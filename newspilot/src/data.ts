@@ -1,4 +1,4 @@
-import branding from '../branding.json';
+import branding from '../branding.json' with {type:'json'};
 export const BRAND = branding;
 export type Run = { id: string; trigger: string; status: string; started: string; finished?: string; duration?: number; url?: string; error?: string; counts?: Record<string, number>; bufferRemaining?: number };
 export type Story = { id: string; title: string; source: string; url?: string; firstSeen: string; status: string; score?: number; image?: string; reason?: string; company?: string; category?: string };
@@ -8,7 +8,7 @@ type Scheduler = { slotAt: string; attemptedAt: string; outcome: string; detail?
   probe?: {verified: boolean; at: string; runUrl?: string};
   lastDispatch?: {at: string; kind: string; outcome: string; runUrl?: string} };
 export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number; scheduler?: Scheduler };
-export const API = new URL('./api/', location.href).pathname;
+const apiPath = () => new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 
 export const formatDate = (value?: string) => value && Number.isFinite(Date.parse(value))
@@ -29,24 +29,37 @@ export const safeUrl = (url?: string) => {
 };
 export const imageUrl = (p: Post) => safeUrl(p.image?.url);
 export const triggerLabel = (trigger: string) => ({schedule:'GitHub schedule',cloudflare:'Cloudflare cron',cloudflare_probe:'Cloudflare probe',workflow_dispatch:'Manual'}[trigger] || trigger);
-export const scheduledTrigger = (data?: Dashboard) => data?.settings.scheduler === 'cloudflare' ? 'cloudflare' : 'schedule';
+const runTime = (run: Run) => Date.parse(run.started);
+export function schedulerStatus(data?: Dashboard, now = Date.now()) {
+  const automatic = (data?.runs || []).filter(r => ['schedule','cloudflare'].includes(r.trigger)
+    && !['skipped','cancelled'].includes(r.status) && Number.isFinite(runTime(r)))
+    .sort((a,b) => runTime(b) - runTime(a));
+  // GitHub Pages can observe automatic runs but cannot read private repository variables.
+  const authority = data?.settings.scheduler ?? (automatic[0]?.trigger === 'cloudflare' ? 'cloudflare'
+    : automatic.length ? 'github' : undefined);
+  const runs = authority === 'invalid' ? [] : automatic.filter(r => r.trigger === (authority === 'cloudflare' ? 'cloudflare' : 'schedule'));
+  const last = runs.find(r => r.status === 'success');
+  const latest = runs[0];
+  const next = data?.workflow === 'active' && !data.settings.emergency && authority && authority !== 'invalid'
+    ? nextSchedule(new Date(now)) : undefined;
+  return {authority, lastSuccess:last?.finished || last?.started, next,
+    ...health(data, latest, now)};
+}
 
-export function health(data?: Dashboard, now = Date.now()) {
+function health(data: Dashboard | undefined, latest: Run | undefined, now: number) {
   if (!data) return { label:'Awaiting data', tone:'neutral', detail:'No recent system snapshot' };
-  if (data.workflow === 'unknown') return { label:'Unverified', tone:'neutral', detail:'Scheduler status is unavailable' };
+  if (data.workflow === 'unknown' && !latest) return { label:'Unverified', tone:'neutral', detail:'Scheduler status is unavailable' };
   if (data.settings.emergency || data.workflow.startsWith('disabled')) return { label:'Stopped', tone:'neutral', detail:'Scheduled jobs are disabled' };
   if (data.settings.enabled === false) return { label:'Paused', tone:'neutral', detail:'Publishing is off' };
   if (data.settings.scheduler === 'invalid') return {label:'Attention',tone:'error',detail:'Scheduler setting is invalid'};
-  const trigger = scheduledTrigger(data);
-  if (trigger === 'cloudflare') {
+  if (data.settings.scheduler === 'cloudflare') {
     const cron = data.scheduler;
-    if (!cron?.probe?.verified) return {label:'Unverified',tone:'warning',detail:'Cloudflare probe not verified'};
-    if (now - Date.parse(cron.slotAt) > 26 * 60_000) return {label:'Delayed',tone:'warning',detail:'Cloudflare heartbeat is overdue'};
-    if (['error','dispatch_unconfirmed','verification_required'].includes(cron.outcome)) return {label:'Attention',tone:'error',detail:'Cloudflare dispatch needs attention'};
+    if (cron && ['error','dispatch_unconfirmed','verification_required','invalid_authority'].includes(cron.outcome)) return {label:'Attention',tone:'error',detail:'Cloudflare dispatch needs attention'};
+    if (cron && now - Date.parse(cron.slotAt) > 26 * 60_000) return {label:'Delayed',tone:'warning',detail:'Cloudflare heartbeat is overdue'};
+    if (!latest && !cron?.probe?.verified) return {label:'Unverified',tone:'warning',detail:'Cloudflare probe not verified'};
   }
-  const latest = data.runs.find(r => r.trigger === trigger && r.status !== 'skipped' && r.status !== 'cancelled');
   if (!latest) return { label:'Unverified', tone:'warning', detail:'No scheduled execution observed' };
-  if (latest.status === 'failure' || latest.status === 'timed_out') return { label:'Attention', tone:'error', detail:'Latest scheduled run failed' };
+  if (['failure','timed_out','action_required','startup_failure','stale'].includes(latest.status)) return { label:'Attention', tone:'error', detail:'Latest scheduled run failed' };
   if (now - Date.parse(latest.started) > 26 * 60_000) return { label:'Delayed', tone:'warning', detail:'Scheduled execution is overdue' };
   if (latest.status !== 'success') return { label:'Running', tone:'warning', detail:'Scheduled execution in progress' };
   return { label:'Healthy', tone:'good', detail:'Latest scheduled execution succeeded' };
@@ -98,7 +111,7 @@ export async function publicDashboard(): Promise<Dashboard> {
   return dashboard;
 }
 export async function privateRequest(path: string, body?: unknown) {
-  const response = await fetch(API + path, { credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(12000),
+  const response = await fetch(apiPath() + path, { credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(12000),
     ...(body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}) });
   if (response.status === 401 && body === undefined) return null;
   if (!response.headers.get('content-type')?.includes('application/json')) return null;

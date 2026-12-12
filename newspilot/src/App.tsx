@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CircleAlert, Clock3, CloudOff, Compass, ExternalLink, Gauge, Layers3, LockKeyhole, Menu, Newspaper, Pause, Play, Radio, RefreshCw, Search, Settings, ShieldCheck, Sparkles, Zap, X, type LucideIcon } from 'lucide-react';
-import { BRAND, display, formatDate, health, imageUrl, isDelivered, nextSchedule, privateRequest, publicDashboard, readPublicCache, safeUrl, scheduledTrigger, triggerLabel, utcDay, xPermalink, type Dashboard, type Post, type Run, type Story } from './data';
+import { Activity, ArrowDownRight, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CircleAlert, Clock3, CloudOff, Compass, ExternalLink, Gauge, Layers3, LockKeyhole, Menu, Newspaper, Pause, Play, Radio, RefreshCw, Search, Settings, ShieldCheck, Sparkles, Zap, X, type LucideIcon } from 'lucide-react';
+import { BRAND, display, formatDate, imageUrl, isDelivered, privateRequest, publicDashboard, readPublicCache, safeUrl, schedulerStatus, triggerLabel, utcDay, xPermalink, type Dashboard, type Post, type Run, type Story } from './data';
 
 type Tab = 'Home' | 'News' | 'Posts' | 'Analytics' | 'Settings';
 type Sheet = { title:string; description?:string; action?:string; value?:number; url?:string; image?:string; imageOnly?:boolean; details?: [string,string][] };
@@ -59,8 +59,7 @@ function runSheet(r:Run):Sheet { return {title:statusLabel(r.status), descriptio
 function postSheet(p:Post):Sheet {return {title:p.headline,image:imageUrl(p),description:p.error,url:xPermalink(p),details:[['Status',deliveryLabel(p)],['Published',formatDate(p.published_at)],['Credit',p.image?.credit||'Unavailable'],['Image source',safeUrl(p.image?.permission_url)||safeUrl(p.image?.url)||'Unavailable'],['Original story',safeUrl(p.verified_source)||safeUrl(p.image?.article_url)||safeUrl(p.article_urls?.[0])||'Unavailable']]};}
 
 function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
-  const state=health(data);
-  const last=data?.runs.find(r=>r.trigger===scheduledTrigger(data)&&r.status==='success');
+  const state=schedulerStatus(data);
   const posts=data?.posts||[];
   const today=posts.filter(p=>isDelivered(p)&&utcDay(p.published_at!)===utcDay()).length;
   const decided=posts.filter(p=>['published','failed','needs_review'].includes(p.status));
@@ -81,7 +80,7 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
   return <div className="home">
     <section className="system glass"><div className="system-top"><span><Radio size={14}/> {data?.settings.scheduler==='cloudflare'?'Cloudflare automation':'Automation'}</span><Flag tone={state.tone}>{state.label}</Flag></div>
       <div className="signal"><Ring tone={state.tone}/><div className="signal-text"><span>System health</span><strong>{state.label}</strong><small>{state.detail}</small></div></div>
-      <div className="system-times"><div><Clock3 size={15}/><span>Last scheduled success<strong>{formatDate(last?.finished||last?.started)}</strong></span></div><div><ArrowRight size={15}/><span>Next cron window<strong>{data?.workflow==='active'&&!data.settings.emergency?formatDate(nextSchedule()):'Unavailable'}</strong></span></div></div>
+      <div className="system-times"><div><Clock3 size={15}/><span>Last scheduled success<strong>{formatDate(state.lastSuccess)}</strong></span></div><div><ArrowRight size={15}/><span>Next cron window<strong>{formatDate(state.next)}</strong></span></div></div>
     </section>
     <section><div className="section-title"><h2>At a glance</h2><span>Swipe metrics</span></div><Metrics metrics={metrics} open={open}/></section>
     <section><div className="section-title"><h2>Recent activity</h2></div>
@@ -172,7 +171,7 @@ function Analytics({data}:{data?:Dashboard}) {
       <Stat label="GitHub cron / Cloudflare cron / manual" value={data?['schedule','cloudflare','workflow_dispatch'].map(kind=>runs.filter(r=>r.trigger===kind).length).join(' / '):'—'}/>
       <Stat label="Successful / failed" value={data?runs.filter(r=>r.status==='success').length+' / '+runs.filter(r=>['failure','timed_out'].includes(r.status)).length:'—'}/>
       <Stat label="Average duration" value={durations.length?Math.round(durations.reduce((x,r)=>x+r.duration!,0)/durations.length)+' s':'—'}/>
-      <Stat label="Last scheduled success" value={formatDate(runs.find(r=>r.trigger===scheduledTrigger(data)&&r.status==='success')?.finished)}/>
+      <Stat label="Last scheduled success" value={formatDate(schedulerStatus(data).lastSuccess)}/>
     </div></section>
     <section className="glass analytics-card"><div className="card-top"><span><Newspaper size={16}/> Editorial decisions</span></div><div className="stat-lines">
       {Object.entries({discovered:'Discovered',selected:'Selected',rejected:'Rejected or omitted',duplicates:'Duplicates prevented',image_unavailable:'No suitable image'}).map(([key,label])=><Stat key={key} label={label} value={display(counts(key))}/>)}
@@ -191,7 +190,7 @@ function Bars({values}:{values:Record<string,number>}) {
   const max=items[0][1];
   return <div className="bars">{items.map(([label,value])=><div className="bar" key={label} title={label+': '+value}><span>{label}</span><i><b style={{width:value/max*100+'%'}}/></i><strong>{value}</strong></div>)}</div>;
 }
-function SettingsPanel({data,hasBackend,open,signedOut,signIn}:{data?:Dashboard;hasBackend:boolean;open:(s:Sheet)=>void;signedOut:()=>void;signIn:(secret:string)=>Promise<void>}) {
+function SettingsPanel({data,hasBackend,open,signedOut,signIn,install}:{data?:Dashboard;hasBackend:boolean;open:(s:Sheet)=>void;signedOut:()=>void;signIn:(secret:string)=>Promise<void>;install?:()=>void}) {
   const [code,setCode]=useState(''),[loginState,setLoginState]=useState(''),[busy,setBusy]=useState(false);
   const privateData=Boolean(data?.private);
   return <section><div className="page-title"><h1>Control centre</h1><p>Manage publishing and monitor connected services.</p></div>
@@ -205,7 +204,7 @@ function SettingsPanel({data,hasBackend,open,signedOut,signIn}:{data?:Dashboard;
       <Control icon={CircleAlert} label="Emergency stop" dangerous disabled={!privateData||!!data?.settings.emergency} onClick={()=>open({title:'Stop automation?',action:'emergency',description:'New automation runs will stop. Already-running jobs and posts accepted by Buffer may still complete.'})}/>
       <Control icon={Clock3} label="View scheduler" onClick={()=>open({title:'Scheduler',description:data?.scheduler?.detail,
         url:data?.scheduler?.lastDispatch?.runUrl||data?.scheduler?.probe?.runUrl||'https://github.com/'+BRAND.repository+'/actions/workflows/news_bot.yml',
-        details:[['Authority',data?.settings.scheduler||'Unavailable'],['GitHub status',data?.workflow||'Unknown'],['Cadence','Every 12 minutes'],
+        details:[['Authority',schedulerStatus(data).authority||'Unavailable'],['GitHub status',data?.workflow||'Unknown'],['Cadence','Every 12 minutes'],
         ['Cloudflare tick',formatDate(data?.scheduler?.slotAt)],['Tick outcome',statusLabel(data?.scheduler?.outcome||'Unavailable')],
         ['Last dispatch',formatDate(data?.scheduler?.lastDispatch?.at)],['Dispatch result',statusLabel(data?.scheduler?.lastDispatch?.outcome||'Unavailable')],
         ['Probe',data?.scheduler?.probe?.verified?'Verified · '+formatDate(data.scheduler.probe.at):data?.scheduler?.probe?'Failed':'Unverified']]})}/>
@@ -216,6 +215,7 @@ function SettingsPanel({data,hasBackend,open,signedOut,signIn}:{data?:Dashboard;
       <Stat label="News categories" value="Set by the RSS registry"/><Stat label="Headline style" value="Editorial workflow"/>
     </section>
     <section className="glass settings-card"><h2>Connected services</h2><Stat label="GitHub Actions" value={data?.workflow||'Unavailable'}/><Stat label="X profile" value={'@'+BRAND.account}/><Stat label="Editorial provider" value="Gemini"/><Stat label="Publishing provider" value="Buffer"/><Stat label="Discovery" value="RSS · Openverse · Commons"/><Stat label="Private telemetry" value={privateData?'Connected':'Locked'}/>
+      {install&&<Control icon={ArrowDownToLine} label="Install App" onClick={install}/>}
     </section>
     <section className="glass settings-card"><h2>Execution log</h2><p>Run outcomes and sanitized categories. Open GitHub for the underlying workflow.</p>
       {(data?.runs||[]).slice(0,5).map(r=><Control key={r.id} icon={Activity} label={statusLabel(r.status)+' · '+formatDate(r.started)} onClick={()=>open(runSheet(r))}/>)}
@@ -250,10 +250,14 @@ function BottomSheet({sheet,close,action}:{sheet:Sheet;close:()=>void;action:(na
 }
 
 function pageFromHash():Tab {return tabs.find(([name])=>location.hash.slice(1)===name.toLowerCase())?.[0]||'Home';}
+type InstallPrompt = Event & {prompt:()=>Promise<unknown>};
 export default function App() {
   const [tab,setTab]=useState<Tab>(pageFromHash),[data,setData]=useState<Dashboard|undefined>(readPublicCache),[sheet,setSheet]=useState<Sheet>();
   const [loading,setLoading]=useState(false),[error,setError]=useState(''),[offline,setOffline]=useState(!navigator.onLine),[backend,setBackend]=useState(false),[update,setUpdate]=useState<ServiceWorker>();
   const busy=useRef(false), pull=useRef<number|null>(null);
+  const installPrompt=useRef<InstallPrompt|null>(null);
+  const [installed,setInstalled]=useState(()=>window.matchMedia('(display-mode: standalone)').matches
+    || (navigator as Navigator & {standalone?:boolean}).standalone === true);
   async function refresh(checkPrivate=true) {
     if(busy.current)return;busy.current=true;setLoading(true);setError('');
     try {
@@ -273,17 +277,34 @@ export default function App() {
     const on=()=>{setOffline(false);void refresh();}; const off=()=>setOffline(true);
     const hash=()=>{setTab(pageFromHash());window.scrollTo(0,0);};
     window.addEventListener('online',on);window.addEventListener('offline',off);window.addEventListener('hashchange',hash);
+    const captureInstall=(event:Event)=>{event.preventDefault();installPrompt.current=event as InstallPrompt;};
+    const finishInstall=()=>{installPrompt.current=null;setInstalled(true);};
+    window.addEventListener('beforeinstallprompt',captureInstall);
+    window.addEventListener('appinstalled',finishInstall);
     if('serviceWorker' in navigator && import.meta.env.PROD) {
-      navigator.serviceWorker.register('./sw.js').then(reg=>{
+      navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{
         if(reg.waiting)setUpdate(reg.waiting);
         reg.addEventListener('updatefound',()=>{ const worker=reg.installing;worker?.addEventListener('statechange',()=>{if(worker.state==='installed'&&navigator.serviceWorker.controller)setUpdate(worker);});});
       }).catch(()=>{});
     }
-    return()=>{clearInterval(refreshTimer);window.removeEventListener('online',on);window.removeEventListener('offline',off);window.removeEventListener('hashchange',hash);};
+    return()=>{clearInterval(refreshTimer);window.removeEventListener('online',on);window.removeEventListener('offline',off);window.removeEventListener('hashchange',hash);
+      window.removeEventListener('beforeinstallprompt',captureInstall);window.removeEventListener('appinstalled',finishInstall);};
   },[]);
   const navigationIndex=tabs.findIndex(([name])=>name===tab);
   const stale=Boolean(data&&Date.now()-Date.parse(data.updated)>16*60_000);
-  const state=health(data);
+  const state=schedulerStatus(data);
+  async function install() {
+    const prompt=installPrompt.current;
+    installPrompt.current=null;
+    if(prompt) {
+      try { await prompt.prompt(); return; } catch { /* Show browser steps if the prompt is unavailable. */ }
+    }
+    setSheet({title:'Install NewsPilot',details:[
+      ['Android','In Chrome, open ⋮ → Add to home screen → Install.'],
+      ['iPhone or iPad','In Safari, tap Share → Add to Home Screen, then turn on Open as Web App if offered.'],
+      ['Desktop','Use your browser’s install option in the address bar or menu.']
+    ]});
+  }
   async function act(name:string,value?:number) {
     if(!data?.private)throw new Error('Owner sign-in is required.');
     const response=await privateRequest('control',{action:name,value});
@@ -303,7 +324,7 @@ export default function App() {
         {tab==='News'&&<News data={data} open={setSheet}/>}
         {tab==='Posts'&&<Posts data={data} open={setSheet}/>}
         {tab==='Analytics'&&<Analytics data={data}/>}
-        {tab==='Settings'&&<SettingsPanel data={data} hasBackend={backend} open={setSheet} signIn={async secret=>{
+        {tab==='Settings'&&<SettingsPanel data={data} hasBackend={backend} open={setSheet} install={installed?undefined:()=>void install()} signIn={async secret=>{
           if(!await privateRequest('login',{secret})) throw new Error('Sign-in service unavailable.');
           await refresh();
         }} signedOut={()=>{void privateRequest('logout',{}).then(()=>{setData(readPublicCache());void refresh(false);}).catch(()=>setError('Could not end the owner session.'));}}/>}
