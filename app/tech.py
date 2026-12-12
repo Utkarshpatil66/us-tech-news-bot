@@ -143,6 +143,16 @@ verbatim supporting phrase of at least four words from the title or excerpt)."""
     return sorted(selected, key=lambda item: (item[1], item[0], item[2]["first_detected"]), reverse=True)
 
 
+def format_published_headline(headline: str) -> str | None:
+    body = re.sub(r"^(?:🚨[\ufe0e\ufe0f]?\s*)+", "", headline.strip())
+    text = f"🚨 {body}"
+    # Headlines contain no URLs. Counting non-ASCII characters as two
+    # conservatively bounds X's weighted length, including the emoji.
+    if not body or sum(1 if char.isascii() else 2 for char in text) > 280:
+        return None
+    return text
+
+
 def checkpoint(store: StateStore, push: bool) -> None:
     if not store.save() or not push:
         return
@@ -277,6 +287,10 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         if not publish:
             log.info("event=dry_run score=%d headline=%s image=%s", score, headline, attribution["url"])
             return headline, content, extension
+        published_headline = format_published_headline(headline)
+        if published_headline is None:
+            log.info("event=skipped reason=invalid_published_headline story=%s", story["cluster_id"])
+            continue
         context = buffer.verify_channel(require_x=True)
         queue = buffer.get_scheduled_posts(context["organization_id"], context["channel_id"])
         if len(queue) >= 10:
@@ -293,7 +307,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         if due - story["first_detected"] > timedelta(hours=12):
             continue
         record = {
-            "status": "pending", "day": due_day, "headline": headline,
+            "status": "pending", "day": due_day, "headline": published_headline,
             "fingerprint": fingerprint, "cluster_id": story["cluster_id"],
             "title": story["representative_title"],
             "article_urls": sorted({item["canonical_url"] for item in story["articles"]}),
@@ -306,7 +320,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         posts.append(record)
         checkpoint(store, push)
         try:
-            post = buffer.create_image_post(context["channel_id"], headline, format_due_at(due), asset_id)
+            post = buffer.create_image_post(context["channel_id"], published_headline, format_due_at(due), asset_id)
         except buffer.PostRejected:
             record["status"] = "rejected"
             checkpoint(store, push)

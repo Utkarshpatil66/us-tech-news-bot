@@ -120,6 +120,8 @@ def test_durable_reservation_precedes_api_and_survives_failure(tmp_path, monkeyp
     def create(*args):
         state = StateStore(path).load()
         assert state["tech_news"]["posts"][0]["status"] == "pending"
+        assert args[1] == f"🚨 {item['title']}"
+        assert state["tech_news"]["posts"][0]["headline"] == args[1]
         raise requests.Timeout
 
     send = Mock(side_effect=create)
@@ -136,6 +138,14 @@ def test_durable_reservation_precedes_api_and_survives_failure(tmp_path, monkeyp
     assert tech.post_quota_used(records, "1900-01-01") == 0
     records.append({"day": records[0]["day"], "status": "rejected"})
     assert tech.post_quota_used(records, records[0]["day"]) == 1
+
+
+def test_format_published_headline():
+    assert tech.format_published_headline(" 🚨️🚨  A complete headline ") == "🚨 A complete headline"
+    assert tech.format_published_headline("a" * 277) == "🚨 " + "a" * 277
+    assert tech.format_published_headline("a" * 278) is None
+    assert tech.format_published_headline("界" * 139) is None
+    assert tech.format_published_headline("🚨 🚨") is None
 
 
 def test_reconcile_records_publication_time(monkeypatch):
