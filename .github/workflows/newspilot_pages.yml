@@ -28,8 +28,10 @@ jobs:
       - uses: actions/configure-pages@v5
       - run: npm ci && npm run build
         working-directory: newspilot
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: newspilot/dist
+      - name: Allow the deployment service to see the artifact
+        run: sleep 12
       - id: deployment
         uses: actions/deploy-pages@v4

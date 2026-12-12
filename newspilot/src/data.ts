@@ -4,7 +4,7 @@ export type Run = { id: string; trigger: string; status: string; started: string
 export type Story = { id: string; title: string; source: string; url?: string; firstSeen: string; status: string; score?: number; image?: string; reason?: string; company?: string; category?: string };
 export type Post = { headline: string; status: string; scheduled_at?: string; published_at?: string; external_link?: string; article_urls?: string[]; verified_source?: string; image?: { url?: string; article_url?: string; permission_url?: string; credit?: string }; error?: string };
 export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimit?: number; aiLimit?: number; importance?: number; monitoring?: boolean };
-export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number };
+export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number };
 export const API = new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 
@@ -46,7 +46,7 @@ export function nextSchedule(now = new Date()) {
 }
 
 async function getJson(url: string) {
-  const response = await fetch(url, {signal:AbortSignal.timeout(10000)});
+  const response = await fetch(url, {signal:AbortSignal.timeout(10000),cache:'no-store'});
   if (!response.ok) throw new Error('Source unavailable');
   return response.json();
 }
@@ -69,6 +69,7 @@ export async function publicDashboard(): Promise<Dashboard> {
     image:{url:safeUrl(p.image?.url),permission_url:safeUrl(p.image?.permission_url),credit:p.image?.credit}
   }));
   const dashboard: Dashboard = {
+    partial:results.some(r=>r.status==='rejected'),
     updated:new Date().toISOString(), workflow:workflow?.state || old?.workflow || 'unknown', settings:{enabled:null},
     runs:runs?.workflow_runs?.map((r:Record<string,string>)=>({
       id:String(r.id), trigger:r.event, status:r.conclusion || r.status, started:r.run_started_at || r.created_at,
