@@ -29,13 +29,12 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: news-bot
-  cancel-in-progress: false
-
 jobs:
   cloudflare-probe:
     if: github.ref_name == github.event.repository.default_branch && github.event_name == 'workflow_dispatch' && inputs.mode == 'cloudflare-probe' && vars.NEWSPILOT_CLOUDFLARE_PROBE == 'true' && (vars.NEWSPILOT_SCHEDULER == '' || vars.NEWSPILOT_SCHEDULER == 'github')
+    concurrency:
+      group: news-bot
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -54,6 +53,11 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.mode != 'cloudflare-probe' &&
         (inputs.mode != 'cloudflare-cron' ||
          (vars.NEWSPILOT_SCHEDULER == 'cloudflare' && vars.NEWSPILOT_EMERGENCY_STOP != 'true'))))
+    # Apply the lock after the authority condition so skipped native ticks
+    # cannot displace a pending Cloudflare job in the shared concurrency group.
+    concurrency:
+      group: news-bot
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
