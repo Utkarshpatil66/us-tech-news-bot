@@ -22,7 +22,7 @@ from app.news import collect_articles
 from app.normalize import normalize_title, title_hash
 from app.scheduler import format_due_at
 from app.tech_feeds import FEEDS
-from app.tech_media import headline_card, select_media, validate_image
+from app.tech_media import is_official, models, select_media, validate_image
 from app.validate import assert_no_links_or_sources
 
 log = get_logger(__name__)
@@ -255,11 +255,25 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             for post in history
         ):
             continue
-        media_story = story
+        variants = models(headline)
+        official_sources = [
+            item for item in articles if is_official(item["canonical_url"])
+            and item["published_at"] and now - timedelta(hours=36) <= item["published_at"] <= now
+            and (duplicate_development(headline, item["title"])
+                 or (variants and variants == models(item["title"]) and (
+                     re.search(r"\b(?:unveil|introduc|launch|releas)", headline, re.I)
+                     and re.search(r"\b(?:unveil|introduc|launch|releas)", item["title"], re.I)
+                 )))
+        ]
+        media_story = {**story, "official_image_sources": official_sources}
         if launch:
             original = {"canonical_url": LAUNCH_SOURCE, "link": LAUNCH_SOURCE, "title": headline}
-            media_story = {**story, "articles": [original, *story["articles"]]}
-        attribution, content, extension = select_media(media_story, headline, permissions, cache)
+            media_story["articles"] = [original, *story["articles"]]
+        media = select_media(media_story, headline, permissions, cache)
+        if media is None:
+            log.info("event=skipped reason=no_authorized_image headline=%s", headline)
+            continue
+        attribution, content, extension = media
         if not publish:
             log.info("event=dry_run score=%d headline=%s image=%s", score, headline, attribution["url"])
             return headline, content, extension
@@ -368,11 +382,12 @@ def verify_live() -> bool:
     context = buffer.verify_channel(require_x=True)
     log.info("event=verified_x_channel name=%s", context["channel_name"])
     headline = "US Tech News unpublished integration verification"
-    content, extension = headline_card(headline), "png"
-    if sample:
-        sample_headline, content, extension = sample
-        Path(f"verification-preview.{extension}").write_bytes(content)
-        log.info("event=live_sample headline=%s", sample_headline)
+    if not sample:
+        log.info("event=draft_skipped reason=no_authorized_image")
+        return False
+    sample_headline, content, extension = sample
+    Path(f"verification-preview.{extension}").write_bytes(content)
+    log.info("event=live_sample headline=%s", sample_headline)
     asset = buffer.upload_image(context["organization_id"], content, extension)
     store.data["draft_verification"] = {"status": "pending"}
     checkpoint(store, True)

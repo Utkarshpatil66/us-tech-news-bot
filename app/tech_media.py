@@ -1,11 +1,13 @@
-"""Select, validate and attribute a story image with documented reuse rights."""
+"""Image discovery for the tech desk. Returns only validated existing images."""
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from io import BytesIO
+import json
 import re
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageStat
 import requests
 
 from app import article
@@ -14,38 +16,118 @@ from app.tech_feeds import OFFICIAL
 
 USER_AGENT = "us-tech-news-bot/1.0 (https://github.com/Utkarshpatil66/us-tech-news-bot)"
 PRODUCT = re.compile(
-    r"\b(?:iPhone\s+\d{1,2}(?:e|\s+(?:Pro(?:\s+Max)?|Plus|Air))?"
-    r"|(?:GeForce\s+)?RTX\s+\d{4}(?:\s+(?:Ti|Super))?"
-    r"|Radeon\s+RX\s+\d{4}(?:\s+XT[X]?)?"
-    r"|(?:Meta\s+)?Quest\s+[23]S?)\b", re.I,
+    r"\b(?:GPT[- ]\d+(?:\.\d+)?(?: (?:Astra|Flash|Luna|Sol|Terra))?"
+    r"|Claude (?:Opus|Sonnet|Haiku) \d+(?:\.\d+)?|Gemini \d+(?:\.\d+)?(?: (?:Pro|Flash(?:[- ]Lite)?))?"
+    r"|iPhone \d{1,2}(?:e| (?:Pro(?: Max)?|Plus|Air))?"
+    r"|(?:GeForce )?RTX \d{4}(?: (?:Ti|Super))?|Radeon RX \d{4}(?: XT[X]?)?"
+    r"|(?:Meta )?Quest [23]S?|Falcon 9(?: Block 5)?|Starship|AWS Trainium\d+"
+    r"|Artemis II|(?:Tesla )?Model [3Y](?: Standard Range(?: Plus)?| Standard| Premium| Performance| Long Range)?)\b", re.I,
 )
+PEOPLE = (
+    "Sam Altman", "Dario Amodei", "Jensen Huang", "Lisa Su", "Satya Nadella",
+    "Tim Cook", "Sundar Pichai", "Demis Hassabis", "Mark Zuckerberg",
+    "Elon Musk", "Aravind Srinivas", "Andy Jassy", "Gwynne Shotwell", "Jeff Bezos",
+)
+LOGO_FILES = {
+    "OpenAI": "OpenAI logo 2025 (wordmark).svg", "ChatGPT": "ChatGPT-Logo.svg",
+    "Anthropic": "Anthropic logo.svg", "Claude": "Claude AI logo.svg",
+    "Google": "Google 2015 logo.svg", "Gemini": "Google Gemini logo.svg",
+    "Google DeepMind": "Google DeepMind logo.svg", "NVIDIA": "Nvidia logo.svg",
+    "Microsoft": "Microsoft logo (2012).svg", "Apple": "Apple logo black.svg",
+    "Meta": "Meta Platforms Inc. logo.svg", "AMD": "AMD Logo.svg",
+    "Intel": "Intel logo 2020.svg", "Tesla": "Tesla Motors.svg", "xAI": "XAI Logo.svg",
+    "Perplexity": "Perplexity AI logo.svg", "Amazon": "Amazon logo.svg",
+    "SpaceX": "SpaceX logo black.svg",
+}
+RELATED_BRANDS = {
+    "OpenAI": {"ChatGPT"}, "ChatGPT": {"OpenAI"}, "Anthropic": {"Claude"},
+    "Claude": {"Anthropic"}, "Gemini": {"Google", "Google DeepMind"},
+    "Google DeepMind": {"Google", "Gemini"},
+}
+JUNK = re.compile(
+    r"\b(?:favicon|avatar|placeholder|spacer|pixel|stock photo|stock image|watermark|advertisement|"
+    r"AI generated|concept art|fan art|mockup|comparison|collage)\b", re.I,
+)
+EVENT = re.compile(r"\b(launch\w*|introduc\w*|unveil\w*|releas\w*|announc\w*|testif\w*|recall\w*)\b", re.I)
+RIGHTS_KEYS = ("rights", "permission_url", "credit")
 
 
-def validate_image(content: bytes) -> str | None:
+def normalized(value: str) -> str:
+    return re.sub(r"[^\w]+", " ", unquote(value).casefold().replace("_", " ")).strip()
+
+
+def names(text: str, subject: str) -> bool:
+    return f" {normalized(subject)} " in f" {normalized(text)} "
+
+
+def models(text: str) -> set[str]:
+    text = re.sub(r"(?<=\w)-(?=\w)", " ", unquote(text))
+    return {normalized(match.group()).removeprefix("geforce ").removeprefix("meta ").removeprefix("tesla ")
+            for match in PRODUCT.finditer(text)}
+
+
+def subjects(story: dict, headline: str) -> dict:
+    titles = [item["title"] for item in story["articles"]]
+    text = f" {normalized(headline)} "
+    companies = sorted(
+        (name for name in LOGO_FILES
+         if names(headline, name) and any(names(title, name) for title in titles)),
+        key=lambda name: (text.index(f" {normalized(name)} "), -len(name)),
+    )
+    products = models(headline) & set().union(*(models(title) for title in titles))
+    exact = [match.group() for match in PRODUCT.finditer(headline)
+             if models(match.group()) & products]
+    people = [name for name in PEOPLE if names(headline, name) and any(names(t, name) for t in titles)]
+    primary = next(iter(exact or people or companies), "")
+    event = EVENT.search(headline)
+    return {"companies": companies, "products": list(dict.fromkeys(exact)), "people": people,
+            "subject": primary, "event": event.group().lower() if event else ""}
+
+
+def image_quality(content: bytes) -> tuple[str, int, int, float] | None:
     formats = {"JPEG": "jpg", "PNG": "png"}
     try:
         with Image.open(BytesIO(content)) as image:
             extension = formats.get(image.format)
-            if not extension or min(image.size) < 200 or image.width * image.height > 25_000_000:
+            width, height = image.size
+            if (not extension or getattr(image, "n_frames", 1) != 1
+                    or min(width, height) < 200 or width * height > 25_000_000):
                 return None
             image.verify()
         with Image.open(BytesIO(content)) as image:
             image.load()
-        return extension
+            sample = image.convert("L")
+            sample.thumbnail((180, 180))
+            contrast = ImageStat.Stat(sample).stddev[0]
+            if image.mode in {"RGBA", "LA", "P"}:
+                alpha = image.convert("RGBA").getchannel("A")
+                alpha.thumbnail((180, 180))
+                contrast = max(contrast, ImageStat.Stat(alpha).stddev[0])
+            return extension, width, height, contrast
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 
 
+def validate_image(content: bytes) -> str | None:
+    quality = image_quality(content)
+    return quality[0] if quality else None
+
+
+def public_https(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme == "https" and bool(parsed.hostname) and not parsed.username and not parsed.password
+
+
 def download_image(url: str, image_host: str | None = None) -> tuple[bytes, str] | None:
     try:
-        if urlsplit(url).scheme != "https" or (image_host and urlsplit(url).hostname != image_host):
+        if not public_https(url) or (image_host and urlsplit(url).hostname != image_host):
             return None
-        deadline = monotonic() + 12
+        deadline = monotonic() + 10
         with article._get_public_url(url, timeout=5, headers={"User-Agent": USER_AGENT}, stream=True) as response:
             response.raise_for_status()
-            mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
             formats = {"image/jpeg": "jpg", "image/png": "png"}
-            if mime not in formats or urlsplit(response.url).scheme != "https":
+            mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if mime not in formats or not public_https(response.url):
                 return None
             if image_host and urlsplit(response.url).hostname != image_host:
                 return None
@@ -57,15 +139,15 @@ def download_image(url: str, image_host: str | None = None) -> tuple[bytes, str]
             extension = validate_image(content)
             if extension == formats[mime]:
                 return bytes(content), extension
-    except (OSError, ValueError, Image.DecompressionBombError, requests.RequestException):
+    except (OSError, ValueError, requests.RequestException):
         return None
+    return None
 
 
 def image_rights(source: str, permissions: dict) -> dict | None:
     exact = permissions.get(source)
     if exact:
         return exact
-    # A scope ends with / so a sibling path or a lookalike host cannot match.
     scopes = [
         prefix for prefix, policy in permissions.items()
         if prefix.startswith("https://") and prefix.endswith("/")
@@ -74,135 +156,329 @@ def image_rights(source: str, permissions: dict) -> dict | None:
     return permissions[max(scopes, key=len)] if scopes else None
 
 
-def approved_media(articles: list[dict], permissions: dict) -> tuple[dict, bytes, str] | None:
-    """Use rights recorded for this article or a licensed publisher section."""
-    def official(item):
-        host = urlsplit(item["canonical_url"]).hostname or ""
-        return any(host == domain or host.endswith("." + domain) for domain in OFFICIAL)
+def reusable_rights(policy: dict) -> bool:
+    return (all(key in policy for key in RIGHTS_KEYS)
+            and bool(policy.get("rights")) and public_https(policy["permission_url"])
+            and not policy.get("public_credit_required"))
 
-    for item in sorted(articles, key=official, reverse=True):
+
+def structured_images(node) -> list[tuple[str, str]]:
+    if isinstance(node, list):
+        return [image for entry in node for image in structured_images(entry)]
+    if not isinstance(node, dict):
+        return []
+    images = structured_images(node.get("@graph", []))
+    types = node.get("@type", [])
+    types = [types] if isinstance(types, str) else types
+    if not isinstance(types, list) or not set(str(t).split("/")[-1] for t in types) & {
+        "NewsArticle", "Article", "BlogPosting", "Product",
+    }:
+        return images
+    media = node.get("image", [])
+    for item in media if isinstance(media, list) else [media]:
+        if isinstance(item, str):
+            images.append((item, ""))
+        elif isinstance(item, dict):
+            url = item.get("contentUrl") or item.get("url")
+            if isinstance(url, str):
+                images.append((url, str(item.get("caption") or item.get("name") or "")))
+    return images
+
+
+class PageImages(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.images = []
+        self.structured = []
+        self.inline = []
+        self.article_depth = 0
+        self.json_ld = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in {"article", "main"}:
+            self.article_depth += 1
+        if tag == "meta" and (attrs.get("property") or attrs.get("name") or "").lower() in {
+            "og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src",
+        }:
+            self.images.append((attrs.get("content", ""), "", "metadata"))
+        elif tag == "img" and self.article_depth:
+            source = attrs.get("data-src") or attrs.get("src")
+            self.inline.append((source, attrs.get("alt") or "", "inline"))
+        elif tag == "script":
+            self.json_ld = attrs.get("type") == "application/ld+json"
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.json_ld = False
+        if tag in {"article", "main"}:
+            self.article_depth = max(0, self.article_depth - 1)
+
+    def handle_data(self, data):
+        if self.json_ld:
+            try:
+                self.structured.extend((*image, "structured") for image in structured_images(json.loads(data)))
+            except (ValueError, RecursionError):
+                pass
+
+
+def page_images(url: str, permissions: dict) -> list:
+    if not article._allowed_by_robots(url, USER_AGENT.split("/")[0]):
+        return []
+    try:
+        with article._get_public_url(url, timeout=5, headers={"User-Agent": USER_AGENT}, stream=True) as response:
+            response.raise_for_status()
+            if not image_rights(response.url, permissions) or "html" not in response.headers.get("Content-Type", ""):
+                return []
+            deadline = monotonic() + 8
+            raw = bytearray()
+            for chunk in response.iter_content(65536):
+                raw.extend(chunk)
+                if len(raw) >= 1_500_000 or monotonic() >= deadline:
+                    break
+            parser = PageImages()
+            parser.feed(raw.decode("utf-8", errors="replace"))
+            return [(urljoin(response.url, src), label, kind)
+                    for src, label, kind in parser.images + parser.structured + parser.inline if src]
+    except (OSError, ValueError, requests.RequestException):
+        return []
+
+
+def best_image(options: list[dict]) -> tuple[dict, bytes, str] | None:
+    best = None
+    best_score = None
+    tried = set()
+    for asset in options:
+        if len(tried) >= 3:
+            break
+        url = asset["url"]
+        if url in tried or not public_https(url):
+            continue
+        tried.add(url)
+        downloaded = download_image(url, asset.get("image_host"))
+        if not downloaded:
+            continue
+        content, extension = downloaded
+        quality = image_quality(content)
+        if not quality:
+            continue
+        _, width, height, contrast = quality
+        logo = asset["kind"] == "logo"
+        if contrast < 6 or width < (700 if logo else 800) or height < (200 if logo else 450):
+            continue
+        if not logo and (width / height > 3 or height / width > 2):
+            continue
+        score = (asset.get("relevance", 0), width >= 1200 and height >= 675,
+                 1 <= width / height <= 2.2, width * height)
+        if best_score is None or score > best_score:
+            best_score = score
+            best = ({**asset, "width": width, "height": height}, content, extension)
+    return best
+
+
+def asset_record(url: str, source: str, policy: dict, kind: str, **details) -> dict:
+    return {"url": url, "article_url": source, "kind": kind,
+            **{key: policy[key] for key in RIGHTS_KEYS},
+            **({"image_host": policy["image_host"]} if policy.get("image_host") else {}), **details}
+
+
+def is_official(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return any(host == domain or host.endswith("." + domain) for domain in OFFICIAL)
+
+
+def approved_media(articles: list[dict], permissions: dict, details: dict | None = None) -> tuple[dict, bytes, str] | None:
+    details = details or {"products": [], "people": [], "companies": []}
+    exact = details["products"] or details["people"] or details["companies"]
+    eligible = [item for item in articles if image_rights(item["canonical_url"], permissions)]
+    for item in sorted(eligible, key=lambda entry: not is_official(entry["canonical_url"]))[:5]:
         source = item["canonical_url"]
         rights = image_rights(source, permissions)
-        if not rights:
+        if not rights or not reusable_rights(rights):
             continue
-        # An explicit press asset may be approved separately from page metadata.
-        if rights.get("image_url"):
-            urls = [rights["image_url"]]
+        url = rights.get("image_url")
+        if url:
+            candidates = [(url, "", "explicit")]
         else:
-            _, og = article.fetch_article_text(item["link"], want_image=True)
-            urls = [og, *item.get("image_urls", [])]
-        for url in dict.fromkeys(urls):
-            if not url:
+            candidates = page_images(item["link"], permissions)
+            candidates += [(url, "", "rss") for url in item.get("image_urls", [])]
+        options = []
+        for url, label, method in candidates:
+            text = urlsplit(url).path + " " + label
+            known = models(text)
+            expected = set().union(*(models(product) for product in details["products"]))
+            if JUNK.search(normalized(text)) or (expected and known - expected):
                 continue
-            image = download_image(url, rights.get("image_host"))
-            if image:
-                content, extension = image
-                attribution = {"url": url, "article_url": source, **{
-                    key: rights[key] for key in ("rights", "permission_url", "credit")
-                }}
-                return attribution, content, extension
+            if re.search(r"\b(?:logo|wordmark|brand mark|sponsor|banner ad)\b", normalized(text)):
+                continue
+            subject_match = any(names(text, name) for name in exact) or bool(expected & known)
+            if method == "inline" and not subject_match:
+                continue
+            score = 3 if method == "explicit" else 2 if subject_match else 1
+            options.append(asset_record(url, source, rights, "announcement" if is_official(source) else "article",
+                                        relevance=score, discovery=method))
+        selected = best_image(sorted(options, key=lambda option: -option["relevance"]))
+        if selected:
+            return selected
     return None
 
 
-def commons_product(product: str) -> dict | None:
-    """Use exact model matches and licenses compatible with headline-only posts."""
-    params = {
-        "action": "query", "format": "json", "formatversion": 2,
-        "generator": "search", "gsrnamespace": 6, "gsrlimit": 6,
-        "gsrsearch": f'intitle:"{product}" filetype:bitmap',
-        "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": 1200,
-    }
+def commons_lookup(subject: str, *, file: str | None = None, allow_trademark: bool = False) -> list[dict]:
+    params = {"action": "query", "format": "json", "formatversion": 2,
+              "prop": "imageinfo", "iiprop": "url|extmetadata|size", "iiurlwidth": 1280}
+    if file:
+        params.update(titles="File:" + file, redirects=1)
+    else:
+        params.update(generator="search", gsrnamespace=6, gsrlimit=6,
+                      gsrsearch=f'intitle:"{subject}" filetype:bitmap')
     try:
         response = requests.get("https://commons.wikimedia.org/w/api.php", params=params,
-                                headers={"User-Agent": USER_AGENT}, timeout=(3, 8))
+                                headers={"User-Agent": USER_AGENT}, timeout=(3, 7))
         response.raise_for_status()
         pages = response.json().get("query", {}).get("pages", [])
+        assets = []
         for page in sorted(pages, key=lambda entry: entry.get("index", 99)):
             title = page.get("title", "").replace("_", " ")
-            models = {match.group().casefold() for match in PRODUCT.finditer(title)}
-            if models != {product.casefold()} or re.search(
-                r"logo|render|concept|comparison|collage|wallpaper|prototype|diagram|packaging|screenshot|mockup",
-                title, re.I,
-            ):
+            if not file and (not names(title, subject) or JUNK.search(normalized(title))
+                             or re.search(r"\b(?:logo|render|diagram|prototype|screenshot)\b", normalized(title))
+                             or (subject in PEOPLE and not re.search(r"\b(?:portrait|headshot)\b", normalized(title)))
+                             or (models(subject) and models(title) != models(subject))):
                 continue
             info = (page.get("imageinfo") or [{}])[0]
             metadata = info.get("extmetadata", {})
-            license_name = metadata.get("LicenseShortName", {}).get("value", "")
-            if (
-                license_name.casefold() not in {"cc0", "cc0 1.0", "public domain", "pdm"}
-                or metadata.get("AttributionRequired", {}).get("value", "").lower() != "false"
-                or metadata.get("Restrictions", {}).get("value")
-            ):
+            def value(key):
+                return str(metadata.get(key, {}).get("value", ""))
+            license_name = value("LicenseShortName")
+            restrictions = strip_html(value("Restrictions")).strip().casefold()
+            if (license_name.casefold() not in {"cc0", "cc0 1.0", "public domain", "pdm"}
+                    or value("AttributionRequired").casefold() == "true"
+                    or (restrictions and not (allow_trademark and restrictions == "trademark"))):
                 continue
-            url = info.get("thumburl") or info.get("url", "")
             source = info.get("descriptionurl", "")
-            if urlsplit(url).hostname != "upload.wikimedia.org" or urlsplit(source).hostname != "commons.wikimedia.org":
+            if urlsplit(source).hostname != "commons.wikimedia.org":
                 continue
-            return {"url": url, "permission_url": source, "rights": license_name,
-                    "credit": strip_html(metadata.get("Artist", {}).get("value", "")),
-                    "kind": "commons_product", "subject": product}
-    except (requests.RequestException, ValueError, TypeError):
-        return None
-    return None
+            urls = [info.get("thumburl"), info.get("url")] if int(info.get("size") or 0) > 5_000_000 else [
+                info.get("url"), info.get("thumburl")]
+            for url in dict.fromkeys(urls):
+                if (url and urlsplit(url).hostname in {"upload.wikimedia.org", "thumb.wikimedia.org"}
+                        and not urlsplit(url).path.lower().endswith(".svg")):
+                    assets.append({"url": url, "permission_url": source, "rights": license_name,
+                                   "credit": strip_html(value("Artist")), "kind": "logo" if file else "commons",
+                                   "subject": subject, "image_host": urlsplit(url).hostname})
+        return assets
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return []
 
 
-def headline_card(headline: str) -> bytes:
-    """Draw an editorial card with no third-party branding or fabricated imagery."""
-    image = Image.new("RGB", (1200, 630), "#101a29")
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, 1200, 12), fill="#50e3c2")
-    draw.text((76, 70), "US TECH NEWS", font=ImageFont.load_default(size=30), fill="#50e3c2")
-    font = ImageFont.load_default(size=60)
-    lines = [""]
-    for word in headline.split():
-        line = (lines[-1] + " " + word).strip()
-        if lines[-1] and draw.textlength(line, font=font) > 1035:
-            lines.append(word)
-        else:
-            lines[-1] = line
-    draw.multiline_text((76, 174), "\n".join(lines), font=font, fill="#f4f6f9", spacing=13)
-    output = BytesIO()
-    image.save(output, format="PNG")
-    return output.getvalue()
+def openverse_lookup(subject: str, category: str) -> list[dict]:
+    try:
+        response = requests.get("https://api.openverse.org/v1/images/",
+                                params={"q": f'"{subject}" {category}', "license": "cc0,pdm",
+                                        "page_size": 6, "mature": "false"},
+                                headers={"User-Agent": USER_AGENT}, timeout=(3, 7))
+        response.raise_for_status()
+        assets = []
+        for item in response.json().get("results", []):
+            title = item.get("title") or ""
+            license_url = item.get("license_url") or ""
+            source = item.get("foreign_landing_url") or ""
+            url = item.get("url") or ""
+            if (not names(title, subject) or JUNK.search(normalized(title))
+                    or re.search(r"\b(?:logo|render|illustration|concept|diagram|screenshot)\b", normalized(title))
+                    or (subject in PEOPLE and not re.search(r"\b(?:portrait|headshot)\b", normalized(title)))
+                    or (models(subject) and models(title) != models(subject))
+                    or item.get("license") not in {"cc0", "pdm"}
+                    or urlsplit(license_url).hostname != "creativecommons.org"
+                    or not urlsplit(license_url).path.startswith(("/publicdomain/zero/", "/publicdomain/mark/"))
+                    or not public_https(source) or not public_https(url)):
+                continue
+            # The photo landing page identifies its source. Commons photographs
+            # are checked through Commons itself for additional rights metadata.
+            if urlsplit(source).hostname == "commons.wikimedia.org":
+                continue
+            assets.append({"url": url, "permission_url": license_url, "image_page": source,
+                           "rights": item["license"].upper(), "credit": item.get("creator") or "",
+                           "kind": "openverse", "subject": subject})
+        return assets
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return []
 
 
-def select_media(story: dict, headline: str, permissions: dict, cache: dict) -> tuple[dict, bytes, str]:
+def cached_assets(cache: dict, key: str, lookup) -> list[dict]:
+    now = int(datetime.now(timezone.utc).timestamp())
+    record = cache.get(key, {})
+    if record.get("expires", 0) > now and "assets" in record:
+        return record["assets"]
+    assets = lookup()
+    if len(cache) >= 64:
+        cache.pop(min(cache, key=lambda key: cache[key].get("expires", 0)))
+    cache[key] = {"assets": assets, "expires": now + (604800 if assets else 21600)}
+    return assets
+
+
+def select_media(story: dict, headline: str, permissions: dict, cache: dict) -> tuple[dict, bytes, str] | None:
     articles = story["articles"]
-    official = approved_media(articles, {key: value for key, value in permissions.items()
-                                        if not key.startswith("asset:")})
-    if official:
-        return official
+    details = subjects(story, headline)
     source = articles[0]["canonical_url"]
-    # A reusable policy can authorize a product photo or an editorial logo
-    # across stories that name the exact subject in both source and headline.
-    for key, asset in permissions.items():
-        if not key.startswith("asset:"):
-            continue
-        subject = key.removeprefix("asset:")
-        exact = re.compile(r"(?<!\w)" + re.escape(subject) + r"(?!\w)", re.I)
-        if exact.search(headline) and exact.search(articles[0]["title"]):
-            media = download_image(asset["image_url"], asset.get("image_host"))
-            if media:
-                attribution = {key: asset[key] for key in ("rights", "permission_url", "credit")}
-                return {**attribution, "url": asset["image_url"], "article_url": source,
-                        "kind": "authorized_asset", "subject": subject}, *media
-    products = {match.group().casefold(): match.group() for match in PRODUCT.finditer(headline)}
-    source_products = {match.group().casefold() for match in PRODUCT.finditer(articles[0]["title"])}
-    # Avoid standalone stock photos for disputes, accidents, or other events.
-    if len(products) == 1 and re.search(r"\b(?:launch\w*|unveil\w*|releas\w*|introduc\w*)\b", headline, re.I):
-        model = next(iter(products))
-        if model in source_products:
-            now = int(datetime.now(timezone.utc).timestamp())
-            record = cache.get(model, {})
-            if record.get("expires", 0) <= now:
-                asset = commons_product(products[model])
-                if len(cache) >= 64:
-                    cache.pop(min(cache, key=lambda key: cache[key]["expires"]))
-                record = cache[model] = {"asset": asset, "expires": now + (604800 if asset else 86400)}
-            asset = record["asset"]
-            if asset:
-                media = download_image(asset["url"], "upload.wikimedia.org")
-                if media:
-                    return {**asset, "article_url": source, "usage": "illustrative product photo"}, *media
-    return {"url": "generated:pillow/headline-card", "article_url": source, "kind": "headline_card",
-            "rights": "Original project graphic", "credit": "US Tech News"}, headline_card(headline), "png"
+    # Official article matches are drawn from this run's existing RSS fetch.
+    original = approved_media([*articles, *story.get("official_image_sources", [])], permissions, details)
+    if original:
+        return original
+    exact = details["products"] + details["people"]
+    product_launch = bool(re.match(r"launch|introduc|unveil|releas|announc", details["event"]))
+    mission_event = bool(re.search(r"\b(?:launch|lands?|explod\w*|crash\w*|rolls? out)\b", headline, re.I))
+    # A competitor mentioned for context is not a stand-in for the lead company.
+    brands = details["companies"][:1]
+    related = [alias for brand in brands for alias in sorted(RELATED_BRANDS.get(brand, set())) if alias not in brands]
+    for name in exact + brands + related:
+        for prefix in ("asset:", "logo:"):
+            policy = permissions.get(prefix + name) or {}
+            if not reusable_rights(policy):
+                continue
+            is_logo = prefix == "logo:" or policy.get("kind") == "logo"
+            kind = "logo" if is_logo else "authorized_asset"
+            if name not in exact and not is_logo:
+                continue
+            if not is_logo and models(name) and (not product_launch or (
+                name.lower().startswith(("falcon", "starship", "artemis")) and mission_event
+            )):
+                continue
+            if policy.get("image_url"):
+                candidates = [asset_record(policy["image_url"], source, policy, kind, subject=name)]
+            elif policy.get("page_url"):
+                page = policy["page_url"]
+                candidates = [
+                    asset_record(url, source, policy, kind, subject=name, discovery=method)
+                    for url, label, method in page_images(page, {page: policy})
+                    if names(urlsplit(url).path + " " + label, name)
+                    and not JUNK.search(normalized(urlsplit(url).path + " " + label))
+                    and (not models(name) or models(urlsplit(url).path + " " + label) == models(name))
+                ]
+            elif is_logo and (policy.get("commons_file") or LOGO_FILES.get(name)):
+                file = policy.get("commons_file") or LOGO_FILES[name]
+                records = cached_assets(cache, f"logo:{file}",
+                                        lambda: commons_lookup(name, file=file, allow_trademark=True))
+                candidates = [asset_record(row["url"], source, policy, "logo", subject=name,
+                                           image_page=row["permission_url"]) for row in records]
+            else:
+                continue
+            selected = best_image(candidates)
+            if selected:
+                return selected
+    if len(exact) != 1:
+        return None
+    subject = exact[0]
+    if models(subject) and not product_launch:
+        return None
+    if models(subject) and subject.lower().startswith(("falcon", "starship", "artemis")) and mission_event:
+        # An archival launch photo can be mistaken for the named mission.
+        return None
+    category = "portrait" if details["people"] else "product photo"
+    for provider, lookup in (("openverse", lambda: openverse_lookup(subject, category)),
+                             ("commons", lambda: commons_lookup(subject))):
+        records = cached_assets(cache, f"{provider}:{normalized(subject)}", lookup)
+        selected = best_image([{**item, "article_url": source, "usage": f"illustrative {category}"}
+                               for item in records])
+        if selected:
+            return selected
+    return None

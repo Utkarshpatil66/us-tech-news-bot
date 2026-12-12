@@ -13,7 +13,9 @@ from app.database import StateStore
 
 def image_bytes():
     image = BytesIO()
-    Image.new("RGB", (300, 240), "blue").save(image, "PNG")
+    sample = Image.new("RGB", (1200, 675), "blue")
+    sample.paste("white", (0, 0, 600, 675))
+    sample.save(image, "PNG")
     return image.getvalue()
 
 
@@ -146,22 +148,76 @@ def test_reconcile_records_publication_time(monkeypatch):
     assert entry["published_at"] == now.isoformat()
 
 
-def test_media_reuses_exact_product_lookup_and_falls_back_to_card(monkeypatch):
+def test_media_reuses_exact_product_lookup_and_skips_without_a_match(monkeypatch):
     title = "Apple introduces iPhone 19 for customers in the United States"
     story = {"articles": [{**sample_article(datetime.now(timezone.utc)), "title": title}]}
-    asset = {"url": "https://upload.wikimedia.org/example.jpg", "rights": "CC0"}
-    lookup = Mock(return_value=asset)
-    monkeypatch.setattr(tech_media, "commons_product", lookup)
+    asset = {"url": "https://upload.wikimedia.org/example.jpg", "rights": "CC0", "kind": "commons"}
+    lookup = Mock(return_value=[asset])
+    monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [])
+    monkeypatch.setattr(tech_media, "commons_lookup", lookup)
     monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
     cache = {}
     for _ in range(2):
         assert tech_media.select_media(story, title, {}, cache)[0]["rights"] == "CC0"
     lookup.assert_called_once_with("iPhone 19")
-    attribution, content, extension = tech_media.select_media(
-        story, title.replace("introduces", "recalls"), {}, cache,
-    )
-    assert attribution["kind"] == "headline_card"
-    assert extension == tech_media.validate_image(content) == "png"
+    assert tech_media.select_media(story, title.replace("introduces", "recalls"), {}, cache) is None
+
+
+@pytest.mark.parametrize("headline,host,authorization,expected", [
+    ("OpenAI introduces GPT-6.3 Astra with native audio and video understanding", "openai.com", "page", "announcement"),
+    ("Apple introduces iPhone 17 Pro with redesigned camera hardware", "techcrunch.com", "page", "article"),
+    ("NVIDIA unveils GeForce RTX 5090 as its flagship graphics card", "nvidia.com", "asset:GeForce RTX 5090", "authorized_asset"),
+    ("Anthropic launches Claude Opus 4.5 for complex agent workflows", "anthropic.com", "logo:Anthropic", "logo"),
+    ("Tesla unveils Model 3 Standard for buyers in the United States", "tesla.com", "search", "openverse"),
+])
+def test_story_image_priority(headline, host, authorization, expected, monkeypatch):
+    page = f"https://{host}/news/story"
+    url = f"https://cdn.example/{headline.replace(' ', '-')}.jpg"
+    rights = {"rights": "Test authorization", "permission_url": "https://example.com/rights", "credit": "Creator"}
+    story = {"articles": [{"title": headline, "canonical_url": page, "link": page}]}
+    policy = {page if authorization == "page" else authorization: rights} if authorization != "search" else {}
+    if authorization.startswith(("asset:", "logo:")):
+        policy[authorization]["image_url"] = url
+    monkeypatch.setattr(tech_media, "page_images", lambda *_: [
+        ("https://cdn.example/advertisement.jpg", "", "metadata"),
+        (url, headline, "structured"),
+    ])
+    monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
+    monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [
+        {"url": url, "kind": "openverse", **rights},
+    ])
+    selected = tech_media.select_media(story, headline, policy, {})
+    assert selected[0]["kind"] == expected
+    assert selected[0]["url"] == url
+
+
+def test_page_parser_extracts_multiple_sources_without_inlining_site_art():
+    parser = tech_media.PageImages()
+    parser.feed("""
+      <meta content='/og.jpg' property='og:image'>
+      <meta name='twitter:image' content='/twitter.jpg'>
+      <nav><img src='/branding.png'></nav>
+      <script type='application/ld+json'>{"@graph":[
+      {"@type":"NewsArticle","image":{"url":"/hero.jpg","caption":"iPhone 17 Pro"}},
+      {"@type":"Organization","image":"/logo.png"}]}</script>
+      <article><img data-src='/product.jpg' alt='iPhone 17 Pro'></article>
+    """)
+    assert parser.images == [("/og.jpg", "", "metadata"), ("/twitter.jpg", "", "metadata")]
+    assert parser.structured == [("/hero.jpg", "iPhone 17 Pro", "structured")]
+    assert parser.inline == [("/product.jpg", "iPhone 17 Pro", "inline")]
+
+
+def test_does_not_substitute_competitor_logo_or_previous_trim(monkeypatch):
+    headline = "OpenAI unveils GPT-6.3 Astra to keep pace with Anthropic"
+    story = {"articles": [{**sample_article(datetime.now(timezone.utc)), "title": headline}]}
+    permissions = {"logo:Anthropic": {"image_url": "https://cdn.example/logo.png", "credit": "",
+                                     "rights": "Test", "permission_url": "https://example.com/terms"}}
+    monkeypatch.setattr(tech_media, "download_image", Mock(return_value=(image_bytes(), "png")))
+    monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [])
+    monkeypatch.setattr(tech_media, "commons_lookup", lambda *_: [])
+    assert tech_media.select_media(story, headline, permissions, {}) is None
+    tech_media.download_image.assert_not_called()
+    assert tech_media.models("Tesla Model 3 Standard") != tech_media.models("Tesla Model 3 Standard Range Plus")
 
 
 def test_draft_dedupe_guard_uses_persisted_status(tmp_path):

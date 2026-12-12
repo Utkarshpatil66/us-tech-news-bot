@@ -1,1 +1,16 @@
-{}
+{
+  "asset:iPhone 17 Pro": {
+    "image_url": "https://upload.wikimedia.org/wikipedia/commons/f/fd/IPhone_17_Pro_%282025-12-28%29.jpg",
+    "image_host": "upload.wikimedia.org",
+    "rights": "CC0 1.0",
+    "permission_url": "https://commons.wikimedia.org/wiki/File:IPhone_17_Pro_(2025-12-28).jpg",
+    "credit": "Olgierd Rudak"
+  },
+  "asset:Model 3 Standard": {
+    "image_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/58/Tesla_Model_3_Standard.jpg/1280px-Tesla_Model_3_Standard.jpg",
+    "image_host": "thumb.wikimedia.org",
+    "rights": "CC0 1.0",
+    "permission_url": "https://commons.wikimedia.org/wiki/File:Tesla_Model_3_Standard.jpg",
+    "credit": "Wlb5V"
+  }
+}
