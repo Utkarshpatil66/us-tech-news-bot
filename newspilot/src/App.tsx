@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CircleAlert, Clock3, CloudOff, Compass, ExternalLink, Gauge, Layers3, LockKeyhole, Menu, Newspaper, Pause, Play, Radio, RefreshCw, Search, Settings, ShieldCheck, Sparkles, Zap, X, type LucideIcon } from 'lucide-react';
-import { BRAND, display, formatDate, health, imageUrl, isDelivered, nextSchedule, privateRequest, publicDashboard, readPublicCache, safeUrl, utcDay, xPermalink, type Dashboard, type Post, type Run, type Story } from './data';
+import { BRAND, display, formatDate, health, imageUrl, isDelivered, nextSchedule, privateRequest, publicDashboard, readPublicCache, safeUrl, scheduledTrigger, triggerLabel, utcDay, xPermalink, type Dashboard, type Post, type Run, type Story } from './data';
 
 type Tab = 'Home' | 'News' | 'Posts' | 'Analytics' | 'Settings';
 type Sheet = { title:string; description?:string; action?:string; value?:number; url?:string; image?:string; imageOnly?:boolean; details?: [string,string][] };
@@ -55,12 +55,12 @@ function Metrics({metrics,open}:{metrics:Metric[];open:(s:Sheet)=>void}) {
     </button>)}
   </div><div className="pagination" aria-label="Metric pages">{metrics.map((m,i)=><button key={m.label} type="button" aria-label={m.label} aria-current={selected===i} onClick={()=>ref.current?.children[i]?.scrollIntoView({behavior:'smooth',block:'nearest',inline:'start'})}/>)}</div></>;
 }
-function runSheet(r:Run):Sheet { return {title:statusLabel(r.status), description:r.error, url:safeUrl(r.url),details:[['Trigger',r.trigger === 'schedule'?'Scheduled':r.trigger==='workflow_dispatch'?'Manual':r.trigger],['Started',formatDate(r.started)],['Completed',formatDate(r.finished)],['Duration',r.duration==null?'Unavailable':String(r.duration)+'s'],...Object.entries(r.counts||{}).map(([k,v])=>[k.replaceAll('_',' '),String(v)] as [string,string])]}; }
+function runSheet(r:Run):Sheet { return {title:statusLabel(r.status), description:r.error, url:safeUrl(r.url),details:[['Trigger',triggerLabel(r.trigger)],['Started',formatDate(r.started)],['Completed',formatDate(r.finished)],['Duration',r.duration==null?'Unavailable':String(r.duration)+'s'],...Object.entries(r.counts||{}).map(([k,v])=>[k.replaceAll('_',' '),String(v)] as [string,string])]}; }
 function postSheet(p:Post):Sheet {return {title:p.headline,image:imageUrl(p),description:p.error,url:xPermalink(p),details:[['Status',deliveryLabel(p)],['Published',formatDate(p.published_at)],['Credit',p.image?.credit||'Unavailable'],['Image source',safeUrl(p.image?.permission_url)||safeUrl(p.image?.url)||'Unavailable'],['Original story',safeUrl(p.verified_source)||safeUrl(p.image?.article_url)||safeUrl(p.article_urls?.[0])||'Unavailable']]};}
 
 function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
   const state=health(data);
-  const last=data?.runs.find(r=>r.trigger==='schedule'&&r.status==='success');
+  const last=data?.runs.find(r=>r.trigger===scheduledTrigger(data)&&r.status==='success');
   const posts=data?.posts||[];
   const today=posts.filter(p=>isDelivered(p)&&utcDay(p.published_at!)===utcDay()).length;
   const decided=posts.filter(p=>['published','failed','needs_review'].includes(p.status));
@@ -75,11 +75,11 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
   ];
   const activity=[
     ...posts.map(p=>({at:p.published_at||p.scheduled_at||'',label:p.headline,sub:deliveryLabel(p),show:()=>open(postSheet(p)),icon:Zap})),
-    ...(data?.runs||[]).map(r=>({at:r.started,label:r.trigger==='schedule'?'Scheduled execution':'Manual execution',sub:statusLabel(r.status),show:()=>open(runSheet(r)),icon:Activity})),
+    ...(data?.runs||[]).map(r=>({at:r.started,label:triggerLabel(r.trigger)+' execution',sub:statusLabel(r.status),show:()=>open(runSheet(r)),icon:Activity})),
     ...(data?.stories||[]).filter(s=>['image_unavailable','failed','duplicate'].includes(s.status)).map(s=>({at:s.firstSeen,label:s.title,sub:statusLabel(s.status),show:()=>open(storySheet(s)),icon:Newspaper}))
   ].sort((a,b)=>b.at.localeCompare(a.at)).slice(0,5);
   return <div className="home">
-    <section className="system glass"><div className="system-top"><span><Radio size={14}/> Automation</span><Flag tone={state.tone}>{state.label}</Flag></div>
+    <section className="system glass"><div className="system-top"><span><Radio size={14}/> {data?.settings.scheduler==='cloudflare'?'Cloudflare automation':'Automation'}</span><Flag tone={state.tone}>{state.label}</Flag></div>
       <div className="signal"><Ring tone={state.tone}/><div className="signal-text"><span>System health</span><strong>{state.label}</strong><small>{state.detail}</small></div></div>
       <div className="system-times"><div><Clock3 size={15}/><span>Last scheduled success<strong>{formatDate(last?.finished||last?.started)}</strong></span></div><div><ArrowRight size={15}/><span>Next cron window<strong>{data?.workflow==='active'&&!data.settings.emergency?formatDate(nextSchedule()):'Unavailable'}</strong></span></div></div>
     </section>
@@ -169,10 +169,10 @@ function Analytics({data}:{data?:Dashboard}) {
     {rows.length?<Trend rows={rows}/>:<Blank icon={Activity} title="No delivery data in this range" description="Only observed dates are charted."/>}
     <div className="stat-lines"><Stat label="Delivered per observed day" value={mean}/><Stat label="Delivery success" value={deliveredResolved.length?Math.round(delivered.length/deliveredResolved.length*100)+'%':'—'}/><Stat label="Failed or needs review" value={data?.private?deliveredResolved.length-delivered.length:'—'}/></div></section>
     <section className="glass analytics-card"><div className="card-top"><span><Radio size={16}/> Recorded workflow runs</span></div><div className="stat-lines">
-      <Stat label="Scheduled / manual" value={data?runs.filter(r=>r.trigger==='schedule').length+' / '+runs.filter(r=>r.trigger==='workflow_dispatch').length:'—'}/>
+      <Stat label="GitHub cron / Cloudflare cron / manual" value={data?['schedule','cloudflare','workflow_dispatch'].map(kind=>runs.filter(r=>r.trigger===kind).length).join(' / '):'—'}/>
       <Stat label="Successful / failed" value={data?runs.filter(r=>r.status==='success').length+' / '+runs.filter(r=>['failure','timed_out'].includes(r.status)).length:'—'}/>
       <Stat label="Average duration" value={durations.length?Math.round(durations.reduce((x,r)=>x+r.duration!,0)/durations.length)+' s':'—'}/>
-      <Stat label="Last scheduled success" value={formatDate(runs.find(r=>r.trigger==='schedule'&&r.status==='success')?.finished)}/>
+      <Stat label="Last scheduled success" value={formatDate(runs.find(r=>r.trigger===scheduledTrigger(data)&&r.status==='success')?.finished)}/>
     </div></section>
     <section className="glass analytics-card"><div className="card-top"><span><Newspaper size={16}/> Editorial decisions</span></div><div className="stat-lines">
       {Object.entries({discovered:'Discovered',selected:'Selected',rejected:'Rejected or omitted',duplicates:'Duplicates prevented',image_unavailable:'No suitable image'}).map(([key,label])=><Stat key={key} label={label} value={display(counts(key))}/>)}
@@ -203,7 +203,12 @@ function SettingsPanel({data,hasBackend,open,signedOut,signIn}:{data?:Dashboard;
       <Control icon={data?.settings.enabled?Pause:Play} label={data?.settings.enabled?'Pause publishing':'Resume publishing'} disabled={!privateData} onClick={()=>open({title:data?.settings.enabled?'Pause publishing?':'Resume publishing?',action:data?.settings.enabled?'pause':'resume',description:'The change will be verified with GitHub. Posts already accepted by Buffer can still be delivered.'})}/>
       <Control icon={Zap} label="Run automation now" disabled={!privateData||!data?.settings.enabled||!!data.settings.emergency} onClick={()=>open({title:'Run automation now?',action:'run',description:'This queues one real publishing run using the normal quota, eligibility, and duplicate checks.'})}/>
       <Control icon={CircleAlert} label="Emergency stop" dangerous disabled={!privateData||!!data?.settings.emergency} onClick={()=>open({title:'Stop automation?',action:'emergency',description:'New automation runs will stop. Already-running jobs and posts accepted by Buffer may still complete.'})}/>
-      <Control icon={Clock3} label="View scheduler" onClick={()=>open({title:'Scheduler',url:'https://github.com/'+BRAND.repository+'/actions/workflows/news_bot.yml',details:[['GitHub status',data?.workflow||'Unknown'],['Cadence','Every 12 minutes'],['Scheduled executions',String(data?.runs.filter(r=>r.trigger==='schedule'&&r.status!=='skipped').length??0)]]})}/>
+      <Control icon={Clock3} label="View scheduler" onClick={()=>open({title:'Scheduler',description:data?.scheduler?.detail,
+        url:data?.scheduler?.lastDispatch?.runUrl||data?.scheduler?.probe?.runUrl||'https://github.com/'+BRAND.repository+'/actions/workflows/news_bot.yml',
+        details:[['Authority',data?.settings.scheduler||'Unavailable'],['GitHub status',data?.workflow||'Unknown'],['Cadence','Every 12 minutes'],
+        ['Cloudflare tick',formatDate(data?.scheduler?.slotAt)],['Tick outcome',statusLabel(data?.scheduler?.outcome||'Unavailable')],
+        ['Last dispatch',formatDate(data?.scheduler?.lastDispatch?.at)],['Dispatch result',statusLabel(data?.scheduler?.lastDispatch?.outcome||'Unavailable')],
+        ['Probe',data?.scheduler?.probe?.verified?'Verified · '+formatDate(data.scheduler.probe.at):data?.scheduler?.probe?'Failed':'Unverified']]})}/>
     </section>
     <section className="glass settings-card"><h2>Publishing preferences</h2><p>Only settings enforced by the workflow can be changed.</p>
       <Control icon={Gauge} label={'Daily ceiling · '+display(data?.settings.dailyLimit)} disabled={!privateData} onClick={()=>open({title:'Daily publishing ceiling',action:'limit',value:data?.settings.dailyLimit??5,description:'Choose between one and five posts per day.'})}/>

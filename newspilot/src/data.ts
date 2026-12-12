@@ -3,8 +3,11 @@ export const BRAND = branding;
 export type Run = { id: string; trigger: string; status: string; started: string; finished?: string; duration?: number; url?: string; error?: string; counts?: Record<string, number>; bufferRemaining?: number };
 export type Story = { id: string; title: string; source: string; url?: string; firstSeen: string; status: string; score?: number; image?: string; reason?: string; company?: string; category?: string };
 export type Post = { headline: string; status: string; scheduled_at?: string; published_at?: string; external_link?: string; article_urls?: string[]; verified_source?: string; image?: { url?: string; article_url?: string; permission_url?: string; credit?: string }; error?: string };
-export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimit?: number; aiLimit?: number; importance?: number; monitoring?: boolean };
-export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number };
+export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimit?: number; aiLimit?: number; importance?: number; monitoring?: boolean; scheduler?: 'github'|'cloudflare'|'invalid' };
+type Scheduler = { slotAt: string; attemptedAt: string; outcome: string; detail?: string; runUrl?: string;
+  probe?: {verified: boolean; at: string; runUrl?: string};
+  lastDispatch?: {at: string; kind: string; outcome: string; runUrl?: string} };
+export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number; scheduler?: Scheduler };
 export const API = new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 
@@ -25,13 +28,23 @@ export const safeUrl = (url?: string) => {
   catch { return undefined; }
 };
 export const imageUrl = (p: Post) => safeUrl(p.image?.url);
+export const triggerLabel = (trigger: string) => ({schedule:'GitHub schedule',cloudflare:'Cloudflare cron',cloudflare_probe:'Cloudflare probe',workflow_dispatch:'Manual'}[trigger] || trigger);
+export const scheduledTrigger = (data?: Dashboard) => data?.settings.scheduler === 'cloudflare' ? 'cloudflare' : 'schedule';
 
 export function health(data?: Dashboard, now = Date.now()) {
   if (!data) return { label:'Awaiting data', tone:'neutral', detail:'No recent system snapshot' };
   if (data.workflow === 'unknown') return { label:'Unverified', tone:'neutral', detail:'Scheduler status is unavailable' };
   if (data.settings.emergency || data.workflow.startsWith('disabled')) return { label:'Stopped', tone:'neutral', detail:'Scheduled jobs are disabled' };
   if (data.settings.enabled === false) return { label:'Paused', tone:'neutral', detail:'Publishing is off' };
-  const latest = data.runs.find(r => r.trigger === 'schedule' && r.status !== 'skipped' && r.status !== 'cancelled');
+  if (data.settings.scheduler === 'invalid') return {label:'Attention',tone:'error',detail:'Scheduler setting is invalid'};
+  const trigger = scheduledTrigger(data);
+  if (trigger === 'cloudflare') {
+    const cron = data.scheduler;
+    if (!cron?.probe?.verified) return {label:'Unverified',tone:'warning',detail:'Cloudflare probe not verified'};
+    if (now - Date.parse(cron.slotAt) > 26 * 60_000) return {label:'Delayed',tone:'warning',detail:'Cloudflare heartbeat is overdue'};
+    if (['error','dispatch_unconfirmed','verification_required'].includes(cron.outcome)) return {label:'Attention',tone:'error',detail:'Cloudflare dispatch needs attention'};
+  }
+  const latest = data.runs.find(r => r.trigger === trigger && r.status !== 'skipped' && r.status !== 'cancelled');
   if (!latest) return { label:'Unverified', tone:'warning', detail:'No scheduled execution observed' };
   if (latest.status === 'failure' || latest.status === 'timed_out') return { label:'Attention', tone:'error', detail:'Latest scheduled run failed' };
   if (now - Date.parse(latest.started) > 26 * 60_000) return { label:'Delayed', tone:'warning', detail:'Scheduled execution is overdue' };
@@ -72,7 +85,10 @@ export async function publicDashboard(): Promise<Dashboard> {
     partial:results.some(r=>r.status==='rejected'),
     updated:new Date().toISOString(), workflow:workflow?.state || old?.workflow || 'unknown', settings:{enabled:null},
     runs:runs?.workflow_runs?.map((r:Record<string,string>)=>({
-      id:String(r.id), trigger:r.event, status:r.conclusion || r.status, started:r.run_started_at || r.created_at,
+      id:String(r.id),
+      trigger:r.event==='workflow_dispatch' && /^Cloudflare cron \d{13}$/.test(r.display_title) ? 'cloudflare'
+        : r.event==='workflow_dispatch' && /^Cloudflare probe \d{13}$/.test(r.display_title) ? 'cloudflare_probe' : r.event,
+      status:r.conclusion || r.status, started:r.run_started_at || r.created_at,
       url:r.html_url, finished:r.status === 'completed' ? r.updated_at : undefined,
       duration:r.status === 'completed' ? (Date.parse(r.updated_at)-Date.parse(r.run_started_at))/1000 : undefined
     })) || old?.runs || [],

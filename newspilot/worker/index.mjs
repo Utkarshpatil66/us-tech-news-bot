@@ -1,3 +1,6 @@
+import {runTrigger,schedulerAuthority} from './scheduler.mjs';
+export {CronGate} from './scheduler.mjs';
+
 const COOKIE = '__Host-newspilot';
 const encoder = new TextEncoder();
 const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures'];
@@ -56,6 +59,7 @@ async function repoSettings(env) {
   const result=await gh(env,'/actions/variables?per_page=50');
   const vars=Object.fromEntries(result.variables.map(v=>[v.name,v.value]));
   return {enabled:vars.ENABLE_TECH_PUBLISHING==='true',emergency:vars.NEWSPILOT_EMERGENCY_STOP==='true',
+    scheduler:schedulerAuthority(vars.NEWSPILOT_SCHEDULER),
     dailyLimit:Number(vars.TECH_DAILY_LIMIT||defaults.dailyLimit),aiLimit:Number(vars.TECH_AI_DAILY_LIMIT||defaults.aiLimit),
     importance:Number(vars.TECH_IMPORTANCE_THRESHOLD||defaults.importance), timezone:vars.BOT_TIMEZONE||'UTC'};
 }
@@ -145,13 +149,14 @@ export function publishingCapacity(settings,posts,aiUsage,bufferRemaining,now=ne
     Math.floor((bufferRemaining-1)/5)))};
 }
 async function dashboard(env) {
-  const [work,runs,settings,doc,ledger,audits]=await Promise.all([
+  const [work,runs,settings,doc,ledger,audits,scheduler]=await Promise.all([
     gh(env,'/actions/workflows/news_bot.yml'),gh(env,'/actions/workflows/news_bot.yml/runs?per_page=50'),
-    repoSettings(env),gh(env,'/contents/data/state.json'),env.DATA.get('telemetry','json'),env.DATA.list({prefix:'audit:',limit:20})]);
+    repoSettings(env),gh(env,'/contents/data/state.json'),env.DATA.get('telemetry','json'),
+    env.DATA.list({prefix:'audit:',limit:20}),env.DATA.get('scheduler:latest','json')]);
   const state=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(doc.content.replace(/\s/g,'')),x=>x.charCodeAt(0))));
   const rows=runs.workflow_runs.map(r=>{
     const detail=ledger?.runs.find(l=>l.id===String(r.id)+'-'+String(r.run_attempt));
-    return {...detail,id:String(r.id),trigger:r.event,status:r.conclusion||r.status,
+    return {...detail,id:String(r.id),trigger:runTrigger(r),status:r.conclusion||r.status,
       started:r.run_started_at||r.created_at, finished:r.status==='completed'?r.updated_at:undefined,
       duration:r.status==='completed'&&r.run_started_at?Math.max(0,Math.round((Date.parse(r.updated_at)-Date.parse(r.run_started_at))/1000)):undefined,
       url:r.html_url};
@@ -171,9 +176,17 @@ async function dashboard(env) {
     runs:rows,posts:posts.map(cleanPost),stories,
     days:Object.fromEntries(Object.entries(ledger?.days||{}).map(([day,{_ids,...counts}])=>[day,counts])),
     bufferRemaining, geminiBatchesPacific:capacity.batches, estimatedCapacity:capacity.estimate,
+    scheduler,
     audit:audits.keys.map(item=>item.metadata).filter(Boolean)};
 }
-export default {async fetch(request,env) {
+export default {
+  async scheduled(controller,env) {
+    const gate=env.CRON_GATE.get(env.CRON_GATE.idFromName('news-bot'));
+    await gate.fetch('https://cron.internal/tick',{
+      method:'POST',body:JSON.stringify({scheduledTime:controller.scheduledTime})
+    });
+  },
+  async fetch(request,env) {
   const url=new URL(request.url), path=url.pathname;
   if(!path.startsWith('/api/')) return env.ASSETS.fetch(request);
   if(path==='/api/status'&&request.method==='GET')return json({configured:configured(env),authenticated:configured(env)&&await auth(request,env)});

@@ -5,5 +5,8 @@
   "assets":{"directory":"./dist","binding":"ASSETS","run_worker_first":["/api/*"]},
   "vars":{"REPOSITORY":"Utkarshpatil66/us-tech-news-bot","DEFAULT_BRANCH":"main"},
   "kv_namespaces":[{"binding":"DATA","id":"REPLACE_WITH_KV_ID"}],
+  "triggers":{"crons":["3,15,27,39,51 * * * *"]},
+  "durable_objects":{"bindings":[{"name":"CRON_GATE","class_name":"CronGate"}]},
+  "migrations":[{"tag":"cron-gate-v1","new_sqlite_classes":["CronGate"]}],
   "ratelimits":[{"name":"LIMIT","namespace_id":"1001","simple":{"limit":8,"period":60}}]
 }

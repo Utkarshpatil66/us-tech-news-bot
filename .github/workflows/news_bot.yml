@@ -1,4 +1,5 @@
 name: news-bot
+run-name: ${{ inputs.mode == 'cloudflare-cron' && format('Cloudflare cron {0}', inputs.scheduler_slot) || inputs.mode == 'cloudflare-probe' && format('Cloudflare probe {0}', inputs.scheduler_slot) || inputs.mode == 'newspilot-run' && 'NewsPilot owner run' || 'news-bot' }}
 
 on:
   schedule:
@@ -17,7 +18,13 @@ on:
           - controlled-launch
           - verify-launch-delivery
           - newspilot-run
+          - cloudflare-cron
+          - cloudflare-probe
         default: dry-run
+      scheduler_slot:
+        description: "Cloudflare cron slot in Unix milliseconds"
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -27,8 +34,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  cloudflare-probe:
+    if: github.ref_name == github.event.repository.default_branch && github.event_name == 'workflow_dispatch' && inputs.mode == 'cloudflare-probe' && vars.NEWSPILOT_CLOUDFLARE_PROBE == 'true' && (vars.NEWSPILOT_SCHEDULER == '' || vars.NEWSPILOT_SCHEDULER == 'github')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify dispatch without running the news pipeline
+        env:
+          SCHEDULER_SLOT: ${{ inputs.scheduler_slot }}
+        run: |
+          [[ "$SCHEDULER_SLOT" =~ ^[0-9]{13}$ ]]
+          echo "Cloudflare cron handoff probe received"
   run:
-    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.NEWSPILOT_EMERGENCY_STOP != 'true')
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      ((github.event_name == 'schedule' &&
+        (vars.NEWSPILOT_SCHEDULER == '' || vars.NEWSPILOT_SCHEDULER == 'github') &&
+        vars.NEWSPILOT_EMERGENCY_STOP != 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.mode != 'cloudflare-probe' &&
+        (inputs.mode != 'cloudflare-cron' ||
+         (vars.NEWSPILOT_SCHEDULER == 'cloudflare' && vars.NEWSPILOT_EMERGENCY_STOP != 'true'))))
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -53,6 +78,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           PUBLISHING_ENABLED: ${{ vars.ENABLE_TECH_PUBLISHING }}
           EMERGENCY_STOP: ${{ vars.NEWSPILOT_EMERGENCY_STOP }}
+          SCHEDULER_SLOT: ${{ inputs.scheduler_slot }}
           NEWSPILOT_TELEMETRY_PATH: ${{ runner.temp }}/newspilot.json
         run: |
           git config user.name "github-actions[bot]"
@@ -68,7 +94,16 @@ jobs:
             TECH_DAILY_LIMIT=1 python -m app.tech --controlled-launch --persist-git
           elif [[ "$MODE" == verify-launch-delivery ]]; then
             python -m app.tech --verify-buffer --persist-git
-          elif [[ "$MODE" == newspilot-run || "$EVENT_NAME" == schedule ]]; then
+          elif [[ "$MODE" == cloudflare-cron || "$MODE" == newspilot-run || "$EVENT_NAME" == schedule ]]; then
+            if [[ "$MODE" == cloudflare-cron ]]; then
+              [[ "$SCHEDULER_SLOT" =~ ^[0-9]{13}$ ]]
+              slot_seconds=$(( SCHEDULER_SLOT / 1000 ))
+              now_seconds=$(date -u +%s)
+              if (( now_seconds < slot_seconds || now_seconds - slot_seconds >= 720 )); then
+                echo "::notice::Cloudflare slot expired before the job started"
+                exit 1
+              fi
+            fi
             if [[ "$EMERGENCY_STOP" == true ]]; then
               echo "::notice::Emergency stop is active"
             elif [[ "$PUBLISHING_ENABLED" == true ]]; then
