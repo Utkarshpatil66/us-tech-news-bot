@@ -324,7 +324,8 @@ def verify_launch_delivery(store: StateStore, record: dict, *, attempts: int = 5
         if (post.get("status") == "sent"
                 and target.scheme == "https"
                 and target.hostname in {"x.com", "twitter.com", "www.x.com", "www.twitter.com"}
-                and re.fullmatch(r"/(?:airoboticworld/status|i/(?:web/)?status)/\d+/?", target.path, re.I)):
+                and re.fullmatch(r"/(?:airoboticworld/status|\d+/status|i/(?:web/)?status)/\d+/?",
+                                 target.path, re.I)):
             record.update(status="published", published_at=post.get("sentAt"), external_link=link)
             checkpoint(store, True)
             log.info("event=launch_delivered x_url=%s", link)
