@@ -2,126 +2,59 @@ name: news-bot
 
 on:
   schedule:
-    # Bootstrap triggers only — the real cadence is state-driven chaining (§23):
-    # each run dispatches the next one ~DISCOVERY_INTERVAL minutes later.
-    # Cron remains as a safety net for when a chain link breaks.
-    - cron: "3,33 * * * *"
+    - cron: "3,15,27,39,51 * * * *"
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Dry run (no Buffer sends)"
-        type: boolean
-        default: false
-      force:
-        description: "Force run outside active window"
-        type: boolean
-        default: false
-      chained:
-        description: "Chained run (waits for discovery slot)"
-        type: boolean
-        default: false
+      mode:
+        description: "Dry run the editorial pipeline or verify the Buffer X channel"
+        type: choice
+        options:
+          - dry-run
+          - verify-buffer
+        default: dry-run
 
 permissions:
   contents: write
-  actions: write
 
-# Chained dispatches must not be dropped: allow new trigger while previous finishes.
 concurrency:
   group: news-bot
   cancel-in-progress: false
 
 jobs:
   run:
+    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.ENABLE_TECH_PUBLISHING == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 7
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run bot
+      - run: python -m pip install -r requirements.txt
+      - name: Run tech desk
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          AI_PROVIDER: gemini
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          AI_PROVIDER: ${{ vars.AI_PROVIDER || 'auto' }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.0-flash' }}
-          GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS || 'gemini-2.0-flash-lite,gemini-1.5-flash' }}
-          BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
-          BUFFER_ORGANIZATION_ID: ${{ secrets.BUFFER_ORGANIZATION_ID }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           BOT_TIMEZONE: ${{ vars.BOT_TIMEZONE || 'UTC' }}
-          BUFFER_API_URL: https://api.buffer.com
-          GH_REPO: ${{ github.repository }}
+          TECH_DAILY_LIMIT: ${{ vars.TECH_DAILY_LIMIT || '5' }}
+          TECH_AI_DAILY_LIMIT: ${{ vars.TECH_AI_DAILY_LIMIT || '35' }}
+          TECH_IMPORTANCE_THRESHOLD: ${{ vars.TECH_IMPORTANCE_THRESHOLD || '75' }}
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
         run: |
-          set +e
-          ARGS=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
-          if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
-          if [ "${{ inputs.chained }}" = "true" ]; then ARGS="$ARGS --chained"; fi
-          python -m app.main $ARGS
-          code=$?
-          # Never fail the workflow on content-level outcomes (no news, AI/Buffer hiccup).
-          # Red runs + dropped crons were the main causes of under-production.
-          if [ $code -eq 1 ]; then
-            echo "::warning::Bot exited 1 (no post / transient hiccup) — keeping workflow green"
-            exit 0
-          fi
-          exit $code
-
-      - name: Commit state if changed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Conflict-proof state commit (chained runs can overlap):
-          # copy new state aside -> hard-reset to origin -> restore -> validate JSON -> commit -> push (retry on race)
-          cp data/state.json /tmp/new_state.json
-          ok=0
-          for attempt in 1 2 3; do
-            git fetch origin main
-            git reset --hard origin/main
-            mkdir -p data
-            cp /tmp/new_state.json data/state.json
-            # NEVER commit corrupt state
-            if ! python -c "import json;json.load(open('data/state.json',encoding='utf-8'))"; then
-              echo "::error::state.json is not valid JSON — refusing to commit"
-              exit 1
-            fi
-            if git diff --quiet -- data/state.json; then
-              echo "No state changes to commit."
-              ok=1
-              break
-            fi
-            git add data/state.json
-            git commit -m "chore: update bot state [skip ci]"
-            if git push; then ok=1; break; fi
-            echo "Push rejected (race with another run) — retrying ($attempt/3)"
-            sleep 5
-          done
-          [ $ok -eq 1 ] || { echo "::error::state commit failed after retries"; exit 1; }
-
-      - name: Dispatch chained discovery run
-        if: always() && vars.ENABLE_CHAIN != 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
-        run: |
-          gh workflow run news-bot \
-            --repo "${{ github.repository }}" \
-            --field "dry_run=$DRY_RUN" \
-            --field "chained=true"
+          if [[ "$MODE" == verify-buffer ]]; then
+            python -m app.tech --verify-buffer
+          elif [[ "$EVENT_NAME" == schedule ]]; then
+            python -m app.tech --publish --persist-git
+          else
+            python -m app.tech
+          fi
+      - name: Report failure
+        if: failure()
+        run: echo "::error::News bot failed. Check the run log and reconcile any pending Buffer reservation before retrying a story."

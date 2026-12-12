@@ -1,133 +1,90 @@
-# x-news-bot
+# Autonomous US Tech News X Bot
 
-Autonomous X (Twitter) news-posting bot — rolling, freshness-first editorial system. GitHub Actions is the **only** runtime; Buffer handles future publication.
+GitHub Actions checks official RSS and Google News RSS every 12 minutes. The bot clusters coverage, prioritizes the last six hours, and asks Gemini to rank confirmed US technology stories and write one 8–18-word headline. It validates a relevant image with documented reuse rights, uploads the bytes to Buffer, and schedules the headline plus image on the connected X channel. Breaking stories schedule first and as soon as two minutes out. Each run schedules at most one post, with a default daily cap of five.
 
-## Architecture
-
-```
-RSS / Google News
-  ↓  12-min discovery cadence (06:00-23:30 BOT time)
-Collect → Normalize → Dedupe (URL → title) → Cluster → Rank
-  ↓  cheap-first gates (no new/relevant story → 0 OpenRouter + 0 Buffer calls)
-Editorial AI (select/reject + format) → Generate → Validate (≤260, rewrite loop)
-  ↓  two paths
-NORMAL (25-180 min gaps, ≤3 queued, ≤180 min horizon)   BREAKING (now+2 min, bypasses queue)
-  ↓
-Buffer GraphQL (api.buffer.com, customScheduled) → X
-  ↓  commit data/state.json (rolling 7-day history)
-GitHub Actions exits — Buffer publishes later
+```text
+Official RSS + Google News RSS
+  → existing feed parser, URL normalization and story clustering
+  → Gemini ranking, evidence check and headline validation
+  → approved announcement, article or press image
+  → Buffer file upload
+  → Git state reservation → Buffer automatic X scheduling → delivery reconciliation
 ```
 
-## Quick start
+## GitHub Actions setup
 
-```bash
-pip install -r requirements.txt -r requirements-dev.txt
-cp .env.example .env  # fill OPENROUTER_API_KEY, BUFFER_ACCESS_TOKEN, BUFFER_CHANNEL_ID
-python -m app.main --dry-run          # full pipeline, no Buffer sends
-python -m app.main --dry-run --force  # bypass active-window gate
-python -m app.buffer --verify         # verify Buffer credentials + channel
-pytest -q
+1. Apply the changes to a branch of your public repository and merge them to its default branch. Confirm repository **Settings → Actions → General** allows GitHub Actions and that the workflow's `contents: write` token can commit `data/state.json` to the default branch. Use a branch rule that permits these state commits. Standard hosted runners in public repositories have no per-minute charge. [GitHub billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
+2. Connect the intended X profile in Buffer through Buffer's official authorization flow. From **Settings → API**, create a personal API key with account and channel read access, posts read/write access, and `assets:write`. Keep the account on Free and leave paid API credits disabled. [Buffer quick start](https://developers.buffer.com/guides/getting-started.html) · [Buffer media upload scopes](https://developers.buffer.com/guides/hosting-media.html)
+3. Use the Buffer GraphQL Explorer or `python -m app.tech --verify-buffer` with a local `BUFFER_API_KEY` to find the X channel ID. With the CLI, set `BUFFER_CHANNEL_ID` and rerun the check to verify the exact target. The default discovery uses the first Buffer organization, so create the key for the organization that owns the X channel. [Buffer GraphQL Explorer](https://developers.buffer.com/explorer.html)
+4. In Google AI Studio, create a Gemini key for a project on the Free tier. In GitHub **Settings → Secrets and variables → Actions → Secrets**, add the three values below. [Google AI Studio pricing](https://ai.google.dev/gemini-api/docs/pricing)
+5. Record approved image sources as described below. Run **Actions → news-bot → Run workflow → dry-run** on the default branch, then run **verify-buffer**. Use the separate unpublished draft test to verify the image upload and attachment on your actual channel.
+6. Under **Settings → Secrets and variables → Actions → Variables**, add `ENABLE_TECH_PUBLISHING=true` to enable automatic scheduled runs. Check the next Actions result and confirm the first eligible post reaches X with its image. Set the variable to `false` to pause future scheduling. Posts already scheduled in Buffer are managed there.
+
+| GitHub repository secret | Value |
+| --- | --- |
+| `GEMINI_API_KEY` | Gemini API key from the Free project |
+| `BUFFER_API_KEY` | Buffer personal API key |
+| `BUFFER_CHANNEL_ID` | ID of the connected X channel |
+
+| Optional repository variable | Default | Effect |
+| --- | --- | --- |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model available on the project's Free tier |
+| `BOT_TIMEZONE` | `UTC` | Time zone for calendar-day quotas |
+| `TECH_DAILY_LIMIT` | `5` | Posts per day, 1–10. Higher values can exhaust Buffer's free allotment |
+| `TECH_AI_DAILY_LIMIT` | `35` | Editorial batches per day, 1–120 |
+| `TECH_IMPORTANCE_THRESHOLD` | `75` | Minimum editorial score, 75–100 |
+
+`AI_PROVIDER` selects the existing local AI adapter. The cloud workflow is configured for Gemini and needs only the three secrets above.
+
+## Image permissions
+
+The checked-in [image permissions file](data/tech_image_permissions.json) starts empty. Public RSS thumbnails and Open Graph metadata do not establish permission to republish. With an empty file, the bot can rank stories and show proposed copy in a dry run but skips public posting.
+
+Add entries for exact canonical article URLs or, when your license covers future images, a publisher's HTTPS path ending in `/` with an exact `image_host` for its licensed CDN. Each entry requires `rights`, `permission_url`, and `credit`. An exact article entry can specify `image_url` to use an approved press asset for that article. Otherwise the bot checks the story's Open Graph or Twitter image first and then its RSS thumbnail. Official sources take priority within a story. Use section-wide permission only if it covers the qualifying announcement and thumbnail images, redistribution through Buffer and X, and the requested credit treatment. Use assets whose terms allow the headline-only post format.
+
+```json
+{
+  "https://publisher.example/news/product-launch": {
+    "image_url": "https://media.publisher.example/press/product-launch.jpg",
+    "rights": "Written permission for this asset on X",
+    "permission_url": "https://publisher.example/press/media-terms",
+    "credit": "Publisher press office"
+  }
+}
 ```
 
-## Secrets
+The download is held in memory, capped at 5 MB, decoded as JPEG or PNG, and discarded after the run. Image source and rights are stored in `data/state.json`. On a public repository that file is visible to readers. Keep permission URLs and attribution free of confidential information.
 
-| Secret | Source |
-|---|---|
-| `OPENROUTER_API_KEY` | openrouter.ai/keys |
-| `BUFFER_ACCESS_TOKEN` | publish.buffer.com/settings/api |
-| `BUFFER_CHANNEL_ID` | `python -m app.buffer --verify` (or Buffer channel settings) |
-| `BUFFER_ORGANIZATION_ID` | auto-discovered; set only to pin it |
+For a specific story, look for an exact-match public-domain or CC0 asset on [Wikimedia Commons](https://commons.wikimedia.org/wiki/Commons:Reusing_content_outside_Wikimedia), relevant [NIST media](https://www.nist.gov/copyrights-disclaimers), or relevant [NASA media](https://www.nasa.gov/nasa-brand-center/images-and-media/). Check the individual asset for third-party ownership, required credit, and any limits on social redistribution before adding it. Only use media whose public attribution terms are compatible with a headline-only post.
 
-Set locally in `.env`, in CI via **GitHub Secrets** (repo Settings → Secrets → Actions). Never commit `.env`.
+## Tests and verification
 
-## Configuration
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+# Populate .env from .env.example for these account checks.
+python -m app.tech
+python -m app.tech --verify-buffer
+python -m app.tech --buffer-draft-image path/to/authorized-test-image.jpg
+```
 
-All tuning is env-driven (`.env.example` documents every key). Central defaults in `app/config.py`.
+The unit suite mocks Buffer. The default CLI and Actions dry runs exercise the editorial pipeline without creating Buffer posts. The draft command uploads an authorized local image and creates an unpublished draft. Inspect its image preview on the intended X channel before enabling automatic publishing. A successful draft verifies API upload and attachment on your account. A successful scheduled delivery verifies Buffer-to-X autopublishing. [Buffer draft API](https://developers.buffer.com/examples/create-draft-post.html)
 
-| Key | Default | Meaning |
-|---|---|---|
-| `BOT_TIMEZONE` | UTC | All daily counts + windows use this zone |
-| `ACTIVE_MONITORING_START/END` | 06:00 / 23:30 | Polling window; outside → overnight collection only or instant exit |
-| `POSTING_START/END_HOUR` | 7 / 22 | Scheduler posting window |
-| `DAILY_POST_TARGET` | 10 | Desired daily total; quality and freshness take priority over filling quota |
-| `MAX_TOTAL_POSTS_PER_DAY` | 10 | Absolute daily cap across all post types |
-| `MAX_AI_POSTS_PER_DAY` | 10 | Maximum news posts the bot can schedule per day |
-| `MAX_NEW_POSTS_PER_RUN` | 2 | Limits each 12-minute discovery run |
-| `MAX_BUFFER_AHEAD_POSTS` | 3 | Rolling queue depth (Buffer Free plan ~10 queued/channel) |
-| `MAX_SCHEDULE_HORIZON_MINUTES` | 180 | Never schedule normal posts further than this |
-| `OPENROUTER_MODEL` | gemini-2.0-flash-exp:free | Configurable; keep temperature 0.4 editorial / 0.7 generation |
-| `FEED_FETCH_WORKERS` | 8 | Maximum parallel RSS fetches |
-| `ENABLE_COMMONS_IMAGES` | false | Optional unreviewed Commons fallback; keep off for consistent library portraits |
-| `ENABLE_ARTICLE_IMAGES` | false | Collect article image metadata only; publishing uses approved subject images |
-| `MAX_IMAGES_PER_POST` | 2 | Up to two separate, relevant subject images |
-| `MAX_IMAGE_POSTS_PER_DAY` | 4 | Upper bound for image-bearing posts; missing/unsuitable images fall back to text |
+## Scheduling and recovery
 
-Feed list (24 feeds: BBC + Google News searches) is the `FEEDS` registry in `app/config.py` — toggle per-feed via `enabled`.
+Cron runs at minutes 03, 15, 27, 39 and 51 on the default branch. GitHub can delay or drop scheduled events. Every run scans up to 12 hours of recent RSS coverage and prioritizes the first six hours. Workflow concurrency prevents overlapping runs and the job has a seven-minute timeout. The existing monthly keepalive workflow supports public repositories with extended quiet periods. [GitHub scheduling](https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#scheduled-workflows-running-at-unexpected-times)
 
-Writing prompts and formats live in `app/editorial.py`; deterministic labels, freshness and duplicate checks live in `app/content.py`.
+The bot commits a reservation before creating a Buffer post. A timeout or uncertain response leaves the reservation `pending` to prevent duplicates. Check Buffer before resolving it. If Buffer created a post, record its `buffer_id` and set its status to `scheduled` for reconciliation. If Buffer confirms no post was created, change the reservation to `rejected`. Successful deliveries record the actual publication time. Buffer delivery errors are reported in Actions and marked `needs_review`. Git pushes are fast-forward only. If the default branch advances while a run is checkpointing, the run fails safely.
 
-Posts use sentence case and one development: `JUST IN: [flags] [subject] [action or attributed statement] [essential detail]`. The label becomes `UPDATE:` after the fresh-news window, or `CONTEXT:` for explanations. Normally use zero to two flags; three require three explicitly supported participants. Speaker attribution and uncertainty remain; publisher credits, photo captions and undated/stale items are rejected. Failed generation leaves the story eligible for a later run instead of publishing the raw headline.
+## Free-tier costs and restrictions
 
-Public-post policy is enforced twice: generated copy is validated in `app/validate.py`, and Buffer independently blocks links/source references at the API boundary. Research sources and asset license/provenance remain in internal state only. Source handles are excluded from AI mention suggestions.
+Expected cost is **₹0/month** with a public GitHub repository, standard Ubuntu runners, a Gemini Free project and Buffer Free within quota. There are about 3,600 scheduled checks in a 30-day month. Private GitHub Free repositories have 2,000 included minutes and can exhaust that allowance at this cadence. Gemini limits depend on model and project. Buffer Free allows 10 queued posts per channel and includes 1,000 GraphQL requests per connected channel per 30 days, up to 3,000. Shared usage, repeated API failures, or higher posting caps reduce the margin. File uploads have separate limits. [GitHub billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Buffer pricing](https://buffer.com/pricing) · [Buffer API limits](https://developers.buffer.com/guides/api-limits.html)
 
-Images match named subjects in the final copy using `data/images/entities.json`. The default is a reviewed library, then text-only fallback. **30 shipped assets** include 15 portraits covering 14 public figures and 15 country/regional flag panels, all **1200 × 1500 (4:5) JPEGs**. Portraits cover Trump, Zelensky, Putin, Xi, Netanyahu, Macron, Modi, Starmer, Meloni, Mohammed bin Salman, Musk, Bezos, Vance and Rubio. Country-level stories can use France, US, Israel, UK, Germany, Italy, Russia, Ukraine, China, India, Saudi Arabia, Brazil, Iran, Palestine and EU flags. Flag designs retain their full proportions on a neutral panel; these are graphics, not photographs of a current event.
+Enabled scheduled runs skip Gemini when no fresh candidate has documented image permission, and skip Buffer creation when no image validates. Previously scheduled posts can still incur Buffer delivery-status lookups. Keep `TECH_AI_DAILY_LIMIT` within the model's active project quota, allowing headroom for retries and other users of the key. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
 
-Named people take priority over country imagery; the bot never substitutes a leader merely because their country appears. For flags, both the final text and selected country codes must support the subjects. Two-subject stories receive two separate images only when both are reachable, and three-country stories are not reduced to a two-flag pair. These are illustrative archival portraits/symbols, not evidence of a new meeting or event. Dates where available, original sources, rights, crop coordinates and checksums are stored in `data/images/index.json`.
+## Files
 
-Open [`data/images/preview.html`](data/images/preview.html) locally to see single and paired layouts. X controls the final display/cropping. `requirements-media.txt` installs the optional offline preparation tools; image processing is not part of each bot run. See [`data/images/README.md`](data/images/README.md) to expand the library. `ENABLE_COMMONS_IMAGES=true` enables metadata-filtered but visually unreviewed search fallback. Direct URLs are checked for reachability, type and size; publisher/Pinterest hosts are blocked at the Buffer boundary. Pinterest may inform a mood board, but is not an image supplier for this bot.
-
-`app/publishing.py` rechecks spacing, publication-time freshness, labels and destination-day quotas immediately before sending. Breaking stories can occupy an earlier free slot instead of being forced behind routine posts. Deferred candidates remain eligible until Buffer accepts them. Dry-run logs show complete copy and selected image URLs without creating Buffer posts.
-
-Feed polling uses a bounded thread pool (`FEED_FETCH_WORKERS`, default 8) and persists ETag/Last-Modified validators in state to reduce repeated downloads. The app already keeps major concerns in separate modules; `app/main.py` remains the orchestrator, with provider and persistence logic isolated in their respective modules.
-
-## GitHub Actions — schedule reality (§39)
-
-GitHub scheduled workflows are **periodic triggers, not real-time guarantees**. They can be delayed under load. The bot compensates via:
-
-- State-driven 12-minute discovery cadence, with cron fallback at :03 and :33
-- Every run fetches a recent RSS window and compares against `first_seen_at`/`last_seen_at`
-- State in `data/state.json` committed back after each run enables next-run recovery
-- Buffer owns future publication — the runner never sleeps
-- The workflow dispatches the next chained run after saving state; `GITHUB_TOKEN` is exposed only to the dispatch and state-push steps, not the bot process. Set the repository Actions variable `ENABLE_CHAIN=false` to pause chaining.
-
-Scheduled workflows on **public repos are free**; 144 runs/day × ~1–2 min would exceed the 2,000 min/month free allowance on private repos. This repo is intended to be **public**.
-
-Schedules are disabled after 60 days of no repo activity — but the bot commits state frequently, so activity is continuous.
-
-## Buffer reality (§40)
-
-- API: **GraphQL** at `https://api.buffer.com`, Bearer token, `createPost(mode: customScheduled, dueAt: ISO8601)` / `posts(status: [scheduled])` / `deletePost`. Old REST (`api.bufferapp.com/1/…`) is deprecated — not used.
-- Rate limits on Free: **100 req/day** — the bot queries the Buffer queue **only before scheduling** + periodic reconcile, budgeting ~25–30 req/day.
-- Limits: Free plan caps ~10 queued posts/channel and 100 API calls/day. `MAX_BUFFER_AHEAD_POSTS=3` is conservative for Free.
-- This project is not responsible for keeping a runner alive. GitHub Actions creates the scheduled Buffer post and exits.
-
-## Daily limits & acceptance scenarios
-
-The bot can schedule **up to 10 news posts per day**, with at most 2 per discovery run and a 3-post rolling Buffer queue. Ten is a cap/target, not a promise: it will not fill slots with weak or stale stories. Fixed-post scheduling is not active, so no daily slots are reserved for it.
-
-Covered by unit tests + mocked integration (see `tests/`):
-
-1. No new news → 0 AI / 0 Buffer calls
-2. One normal story → schedules within horizon
-3. Breaking while normals queued → breaking slots near-immediately
-4. Same event from 5 sources → 1 cluster, 1 post
-5. New development on known story → new post after `MIN_DEVELOPMENT_GAP`
-6. 10/day reached → no additional AI posts
-7. Queue near capacity → normal deferred, breaking may still proceed
-8. Missed/delayed run → next run recovers via RSS window + state
-9. OpenRouter failure → retry, no malformed Buffer post
-10. Explicit Buffer image rejection → text-only retry; daily image count increments only for accepted media
-11. Overlapping runs → `concurrency: news-bot` prevents duplicate scheduling
-12. `DRY_RUN=true` → full pipeline, zero Buffer mutations
-
-## Monitoring
-
-Every run logs. The end-of-run **RUN SUMMARY** block reports: feeds attempted/succeeded/failed, articles collected, url/title/history dedup, clusters, candidates, AI calls/failures, posts generated/rejected, daily counts, Buffer queue size, scheduled posts, next due time, errors. Secrets are never logged.
-
-## Manual testing via Actions
-
-Actions → news-bot → **Run workflow** → toggle `dry_run` / `force`.
-
-## License
-
-MIT
+- `app/tech.py`, `app/tech_feeds.py` and `app/tech_media.py` implement the news desk, feed registry and image selection using existing repository modules.
+- `app/ai.py`, `app/article.py`, `app/buffer.py` and `app/config.py` provide the provider, article access and Buffer extensions.
+- `.github/workflows/news_bot.yml` runs the scheduled job and manual checks. `data/tech_image_permissions.json` records image rights.
+- `requirements.txt`, `requirements-media.txt`, `.env.example` and `tests/test_tech.py` cover installation, configuration and verification.

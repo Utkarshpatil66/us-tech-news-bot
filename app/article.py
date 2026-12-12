@@ -31,6 +31,8 @@ def _is_public_http_url(url: str) -> bool:
         if port is not None and not 1 <= port <= 65535:
             return False
         host = parsed.hostname.rstrip(".").lower()
+        if any(host == domain or host.endswith("." + domain) for domain in ("x.com", "twitter.com")):
+            return False
         try:
             addresses = [ipaddress.ip_address(host)]
         except ValueError:
@@ -45,14 +47,15 @@ def _is_public_http_url(url: str) -> bool:
         return False
 
 
-def _get_public_url(url: str, *, timeout: int, headers: dict) -> requests.Response:
+def _get_public_url(url: str, *, timeout: int, headers: dict, stream: bool = False) -> requests.Response:
     """GET a public URL while validating each redirect before following it."""
     current = url
     for redirect_count in range(6):
         if not _is_public_http_url(current):
             raise ValueError("URL destination is not a public HTTP(S) address")
+        options = {"stream": True} if stream else {}
         response = requests.get(
-            current, timeout=timeout, headers=headers, allow_redirects=False
+            current, timeout=timeout, headers=headers, allow_redirects=False, **options
         )
         if response.status_code not in _REDIRECT_CODES:
             return response

@@ -203,7 +203,7 @@ MIN_CANDIDATE_SCORE_CATCHUP: int = _env_int("MIN_CANDIDATE_SCORE_CATCHUP", 12)
 
 # ── Buffer ───────────────────────────────────────────
 BUFFER_API_URL: str = _env_str("BUFFER_API_URL", "https://api.buffer.com")
-BUFFER_ACCESS_TOKEN: str = _env_str("BUFFER_ACCESS_TOKEN", "")
+BUFFER_ACCESS_TOKEN: str = _env_str("BUFFER_API_KEY", "") or _env_str("BUFFER_ACCESS_TOKEN", "")
 BUFFER_CHANNEL_ID: str = _env_str("BUFFER_CHANNEL_ID", "")
 BUFFER_ORGANIZATION_ID: str = _env_str("BUFFER_ORGANIZATION_ID", "")
 
@@ -212,9 +212,9 @@ OPENROUTER_API_KEY: str = _env_str("OPENROUTER_API_KEY", "")
 
 # -- Gemini (Google AI Studio) --
 GEMINI_API_KEY: str = _env_str("GEMINI_API_KEY", "")
-GEMINI_MODEL: str = _env_str("GEMINI_MODEL", "gemini-2.0-flash")
+GEMINI_MODEL: str = _env_str("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODELS: list[str] = [
-    s.strip() for s in _env_str("GEMINI_FALLBACK_MODELS", "gemini-2.0-flash-lite,gemini-1.5-flash").split(",") if s.strip()
+    s.strip() for s in _env_str("GEMINI_FALLBACK_MODELS", "").split(",") if s.strip()
 ]
 
 # AI provider: "openrouter", "gemini", or "auto" (prefer openrouter if key set, else gemini)

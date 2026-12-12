@@ -189,7 +189,7 @@ def _chat_gemini_once(
 ) -> str:
     """Single Gemini model attempt with quick retries for transient errors."""
     url = GEMINI_URL.format(model=model)
-    params = {"key": config.GEMINI_API_KEY}
+    headers = {"x-goog-api-key": config.GEMINI_API_KEY}
     body = _gemini_messages(messages)
     body["generationConfig"] = {
         "temperature": temperature,
@@ -198,18 +198,18 @@ def _chat_gemini_once(
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
-            resp = requests.post(url, params=params, json=body, timeout=30)
+            resp = requests.post(url, headers=headers, json=body, timeout=30)
             if resp.status_code == 429:
                 mark_rate_limited(model)
                 log.warning("Gemini %s rate-limited (429), rotating", model)
                 raise RuntimeError(f"Rate-limited 429 for {model}")
             if resp.status_code == 404:
-                raise RuntimeError(f"Model {model} not available (404): {resp.text[:300]}")
+                raise RuntimeError(f"Model {model} not available (404)")
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
-                raise ValueError(f"No candidates in Gemini response: {data}")
+                raise ValueError("No candidates in Gemini response")
             parts = ((candidates[0].get("content") or {}).get("parts") or [])
             text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
             if not text:

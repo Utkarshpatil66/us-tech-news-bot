@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import json
+from base64 import b64encode
 from typing import Any
 
 import requests
@@ -68,7 +69,7 @@ def _gql(query: str, variables: dict | None = None) -> dict:
 
 # ── Public API ───────────────────────────────────────
 
-def verify_channel() -> dict:
+def verify_channel(*, require_x: bool = False) -> dict:
     """
     Verify credentials and resolve channel/organization.
     Returns {organization_id, channel_id, channel_name, service}.
@@ -125,6 +126,8 @@ def verify_channel() -> dict:
 
     if not target_ch:
         raise RuntimeError("No channels found in organization")
+    if require_x and target_ch.get("service", "").lower() not in {"x", "twitter"}:
+        raise RuntimeError("BUFFER_CHANNEL_ID must identify an X channel")
 
     result = {
         "organization_id": org_id,
@@ -134,6 +137,94 @@ def verify_channel() -> dict:
     }
     log.info("Buffer verified: org=%s channel=%s (%s)", org_id, result["channel_id"], result["service"])
     return result
+
+
+def upload_image(organization_id: str, content: bytes, extension: str) -> str:
+    metadata = ",".join(
+        f"{key} {b64encode(value.encode()).decode()}"
+        for key, value in {"filename": f"news.{extension}", "organizationId": organization_id}.items()
+    )
+    headers = {
+        "Authorization": f"Bearer {config.BUFFER_ACCESS_TOKEN}",
+        "Tus-Resumable": "1.0.0",
+        "Content-Type": "application/offset+octet-stream",
+        "Upload-Length": str(len(content)),
+        "Upload-Metadata": metadata,
+    }
+    for attempt in range(3):
+        response = requests.post(
+            "https://uploads.buffer.com/uploads", headers=headers, data=content,
+            timeout=25, allow_redirects=False,
+        )
+        if response.status_code == 429 and attempt < 2:
+            delay = response.headers.get("Retry-After", "")
+            if delay.isdecimal() and int(delay) > 15:
+                break
+            time.sleep(max(2 ** attempt, int(delay)) if delay.isdecimal() else 2 ** attempt)
+            continue
+        if response.status_code != 201:
+            raise RuntimeError(f"Buffer image upload rejected (HTTP {response.status_code})")
+        asset = response.json()
+        if asset.get("status") != "ready" or asset.get("type") != "image" or not asset.get("id"):
+            raise RuntimeError("Buffer did not return a ready image")
+        return asset["id"]
+    raise RuntimeError("Buffer image upload rate-limited")
+
+
+class PostRejected(RuntimeError):
+    """Buffer explicitly declined this request before creating a post."""
+
+
+def create_image_post(channel_id: str, headline: str, due_at: str | None, asset_id: str) -> dict:
+    from app.validate import assert_no_links_or_sources
+
+    assert_no_links_or_sources(headline)
+    schedule = (
+        f"mode: customScheduled, dueAt: {_gql_string(due_at)}"
+        if due_at else "mode: addToQueue, saveToDraft: true"
+    )
+    query = f"""
+    mutation {{
+      createPost(input: {{
+        text: {_gql_string(headline)}
+        channelId: {_gql_string(channel_id)}
+        schedulingType: automatic
+        {schedule}
+        assets: [{{image: {{id: {_gql_string(asset_id)}}}}}]
+      }}) {{
+        ... on PostActionSuccess {{ post {{ id dueAt status assets {{ id }} }} }}
+        ... on MutationError {{ __typename message }}
+      }}
+    }}
+    """
+    # A timed-out mutation might have succeeded. The caller holds its reservation.
+    response = requests.post(
+        config.BUFFER_API_URL,
+        headers={"Authorization": f"Bearer {config.BUFFER_ACCESS_TOKEN}"},
+        json={"query": query}, timeout=20, allow_redirects=False,
+    )
+    if response.status_code == 429:
+        raise PostRejected("Buffer rate-limited post creation")
+    if response.status_code != 200:
+        raise RuntimeError(f"Unconfirmed Buffer response (HTTP {response.status_code})")
+    data = response.json()
+    result = (data.get("data") or {}).get("createPost") or {}
+    if result.get("message") and not data.get("errors"):
+        raise PostRejected("Buffer rejected post creation")
+    post = result.get("post") or {}
+    if data.get("errors") or not post.get("id") or not any(
+        asset.get("id") == asset_id for asset in post.get("assets") or []
+    ):
+        raise RuntimeError("Buffer did not confirm a post with media")
+    return post
+
+
+def get_post_statuses(post_ids: list[str]) -> dict:
+    fields = [
+        f"p{index}: post(input: {{id: {_gql_string(post_id)}}}) {{ id status dueAt sentAt externalLink }}"
+        for index, post_id in enumerate(post_ids)
+    ]
+    return {post["id"]: post for post in _gql("query {" + " ".join(fields) + "}").values() if post}
 
 
 def get_scheduled_posts(organization_id: str, channel_id: str, limit: int = 20) -> list[dict]:
