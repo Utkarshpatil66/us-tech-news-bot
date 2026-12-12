@@ -310,16 +310,22 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
     return None
 
 
-def verify_launch_delivery(store: StateStore, record: dict) -> None:
+def verify_launch_delivery(store: StateStore, record: dict, *, attempts: int = 5) -> None:
     due = publication_time(record["scheduled_at"])
-    time.sleep(max(0, (due - datetime.now(timezone.utc)).total_seconds()) + 10)
-    for attempt in range(5):
+    delay = (due - datetime.now(timezone.utc)).total_seconds() + 10
+    if delay > 0:
+        time.sleep(delay)
+    for attempt in range(attempts):
         post = buffer.get_post_statuses([record["buffer_id"]]).get(record["buffer_id"], {})
         link = post.get("externalLink") or ""
-        if (post.get("status") == "sent" and post.get("sentAt")
-                and urlsplit(link).hostname in {"x.com", "twitter.com", "www.x.com"}
-                and re.fullmatch(r"/airoboticworld/status/\d+/?", urlsplit(link).path, re.I)):
-            record.update(status="published", published_at=post["sentAt"], external_link=link)
+        target = urlsplit(link)
+        if target.scheme == "https" and target.hostname in {"x.com", "twitter.com", "www.x.com", "www.twitter.com"}:
+            log.info("event=launch_status status=%s x_path=%s", post.get("status"), target.path)
+        if (post.get("status") == "sent"
+                and target.scheme == "https"
+                and target.hostname in {"x.com", "twitter.com", "www.x.com", "www.twitter.com"}
+                and re.fullmatch(r"/(?:airoboticworld/status|i/(?:web/)?status)/\d+/?", target.path, re.I)):
+            record.update(status="published", published_at=post.get("sentAt"), external_link=link)
             checkpoint(store, True)
             log.info("event=launch_delivered x_url=%s", link)
             return
@@ -328,7 +334,7 @@ def verify_launch_delivery(store: StateStore, record: dict) -> None:
             checkpoint(store, True)
             reason = (post.get("error") or {}).get("message") or post["status"]
             raise RuntimeError("Buffer launch delivery error: " + reason.replace(config.BUFFER_ACCESS_TOKEN or "\0", "[redacted]"))
-        if attempt < 4:
+        if attempt < attempts - 1:
             time.sleep(20)
     raise RuntimeError(f"Buffer launch delivery unconfirmed: status={post.get('status', 'missing')}; no verified X permalink")
 
@@ -416,7 +422,16 @@ def main() -> int:
             draft = buffer.create_image_post(context["channel_id"], "Image attachment verification draft", None, asset)
             print(f"Buffer draft ID {draft['id']}")
         elif args.verify_buffer:
-            print(buffer.verify_channel(require_x=True))
+            if args.persist_git:
+                store = StateStore()
+                launch_posts = [record for record in store.load().get("tech_news", {}).get("posts", [])
+                                if record.get("controlled_launch") and record.get("buffer_id")]
+                if launch_posts:
+                    verify_launch_delivery(store, launch_posts[0], attempts=1)
+                else:
+                    raise RuntimeError("Controlled launch has no recorded Buffer post")
+            else:
+                print(buffer.verify_channel(require_x=True))
         else:
             run(publish=args.publish or args.controlled_launch, push=args.persist_git, launch=args.controlled_launch)
     except Exception as exc:

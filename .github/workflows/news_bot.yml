@@ -14,6 +14,7 @@ on:
           - verify-live
           - verify-dedup
           - controlled-launch
+          - verify-launch-delivery
         default: dry-run
 
 permissions:
@@ -61,6 +62,8 @@ jobs:
           elif [[ "$MODE" == controlled-launch ]]; then
             [[ "$PUBLISHING_ENABLED" == false ]] || exit 1
             TECH_DAILY_LIMIT=1 python -m app.tech --controlled-launch --persist-git
+          elif [[ "$MODE" == verify-launch-delivery ]]; then
+            python -m app.tech --verify-buffer --persist-git
           elif [[ "$EVENT_NAME" == schedule ]]; then
             python -m app.tech --publish --persist-git
           else
