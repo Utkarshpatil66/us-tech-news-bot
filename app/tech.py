@@ -8,6 +8,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from app import ai, buffer, config
 from app.clustering import cluster_articles
@@ -23,6 +26,8 @@ from app.tech_media import headline_card, select_media, validate_image
 from app.validate import assert_no_links_or_sources
 
 log = get_logger(__name__)
+LAUNCH_SOURCE = "https://openai.com/index/introducing-gpt-6-3-astra/"
+LAUNCH_HEADLINE = "OpenAI unveils GPT-6.3 Astra with native audio and video understanding in ChatGPT and Codex"
 TRUSTED_PUBLISHERS = {
     "associated press", "reuters", "bloomberg.com", "bloomberg", "cnbc", "techcrunch",
     "ars technica", "the verge", "wired", "the new york times", "the wall street journal",
@@ -179,13 +184,13 @@ def reconcile(posts: list[dict], now: datetime) -> bool:
     return needs_review
 
 
-def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] | None:
+def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> tuple[str, bytes, str] | None:
     now = datetime.now(timezone.utc)
     daily_limit = bounded_env("TECH_DAILY_LIMIT", 5, 1, 10)
     ai_limit = bounded_env("TECH_AI_DAILY_LIMIT", 35, 1, 120)
     threshold = bounded_env("TECH_IMPORTANCE_THRESHOLD", 75, 75, 100)
     key = {"gemini": config.GEMINI_API_KEY, "openrouter": config.OPENROUTER_API_KEY}.get(config.AI_PROVIDER)
-    if not key:
+    if not key and not launch:
         raise ValueError("Configure the API key for AI_PROVIDER (gemini or openrouter)")
     if publish and not (config.BUFFER_ACCESS_TOKEN and config.BUFFER_CHANNEL_ID):
         raise ValueError("Publishing requires BUFFER_API_KEY and BUFFER_CHANNEL_ID")
@@ -195,6 +200,8 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
     state = store.load()
     desk = state.setdefault("tech_news", {"posts": [], "ai_usage": {}})
     posts = desk["posts"]
+    if launch and any(post.get("controlled_launch") for post in posts):
+        raise RuntimeError("Controlled launch already reserved or attempted")
     if publish:
         needs_review = reconcile(posts, now)
         if any(record.get("checked_at") == now.isoformat() for record in posts):
@@ -202,10 +209,13 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
         if needs_review:
             raise RuntimeError("Buffer delivery needs review")
     day = _today_key(now)
+    ai_day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    if launch or any(post.get("controlled_launch") and post["day"] == day for post in posts):
+        daily_limit = 1
     # Keep unresolved reservations in dedupe history even after the day rolls over.
     history = [post for post in posts if post["status"] != "rejected"] + state["posts"]
     usage = desk["ai_usage"]
-    if post_quota_used(posts, day) >= daily_limit or usage.get(day, 0) >= ai_limit:
+    if post_quota_used(posts, day) >= daily_limit or (not launch and usage.get(ai_day, 0) >= ai_limit):
         log.info("event=quota_reached day=%s", day)
         return
     permissions = json.loads((config.DATA_DIR / "tech_image_permissions.json").read_text(encoding="utf-8"))
@@ -217,15 +227,25 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
     stories = candidates(articles, history, now)
     log.info("event=discovery articles=%d candidates=%d feeds_failed=%d", len(articles), len(stories), stats["failed"])
     if not stories:
+        if launch:
+            raise RuntimeError("Source-verified launch story is no longer fresh or is a duplicate")
         return
     batch = title_hash("|".join(sorted(story["cluster_id"] for story in stories)))
-    if publish and desk.get("last_reviewed_batch") == batch:
+    if publish and not launch and desk.get("last_reviewed_batch") == batch:
         return
-    if publish:
-        desk["ai_usage"] = {day: usage.get(day, 0) + 1}
+    if publish and not launch:
+        desk["ai_usage"] = {ai_day: usage.get(ai_day, 0) + 1}
         checkpoint(store, push)
-    selected = decisions(stories, history, threshold)
-    log.info("event=editorial_complete provider=%s model=%s eligible=%d", config.AI_PROVIDER, config.GEMINI_MODEL, len(selected))
+    if launch:
+        selected = [
+            (90, True, story, LAUNCH_HEADLINE) for story in stories
+            if "openai unveils gpt-6.3 astra" in story["representative_title"].casefold()
+        ][:1]
+        if not selected:
+            raise RuntimeError("Source-verified launch story is no longer fresh or is a duplicate")
+    else:
+        selected = decisions(stories, history, threshold)
+        log.info("event=editorial_complete provider=%s model=%s eligible=%d", config.AI_PROVIDER, config.GEMINI_MODEL, len(selected))
     cache = desk.setdefault("reusable_media", {})
     for score, breaking, story, headline in selected:
         fingerprint = title_hash(normalize_title(headline))
@@ -235,7 +255,11 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
             for post in history
         ):
             continue
-        attribution, content, extension = select_media(story, headline, permissions, cache)
+        media_story = story
+        if launch:
+            original = {"canonical_url": LAUNCH_SOURCE, "link": LAUNCH_SOURCE, "title": headline}
+            media_story = {**story, "articles": [original, *story["articles"]]}
+        attribution, content, extension = select_media(media_story, headline, permissions, cache)
         if not publish:
             log.info("event=dry_run score=%d headline=%s image=%s", score, headline, attribution["url"])
             return headline, content, extension
@@ -262,6 +286,9 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
             "article_published_at": story["first_detected"].isoformat(),
             "scheduled_at": due.isoformat(), "image": attribution, "asset_id": asset_id,
         }
+        if launch:
+            record.update(controlled_launch=True, verified_source=LAUNCH_SOURCE)
+            record["article_urls"].append(LAUNCH_SOURCE)
         posts.append(record)
         checkpoint(store, push)
         try:
@@ -273,11 +300,37 @@ def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] 
         record.update(status="scheduled", buffer_id=post["id"], scheduled_at=post.get("dueAt") or due.isoformat())
         checkpoint(store, push)
         log.info("event=scheduled story=%s buffer_id=%s", story["cluster_id"], post["id"])
+        if launch:
+            log.info("event=launch_submission headline=%s image=%s", headline, attribution["url"])
+            verify_launch_delivery(store, record)
         return
     if publish:
         desk["last_reviewed_batch"] = batch
         checkpoint(store, push)
     return None
+
+
+def verify_launch_delivery(store: StateStore, record: dict) -> None:
+    due = publication_time(record["scheduled_at"])
+    time.sleep(max(0, (due - datetime.now(timezone.utc)).total_seconds()) + 10)
+    for attempt in range(5):
+        post = buffer.get_post_statuses([record["buffer_id"]]).get(record["buffer_id"], {})
+        link = post.get("externalLink") or ""
+        if (post.get("status") == "sent" and post.get("sentAt")
+                and urlsplit(link).hostname in {"x.com", "twitter.com", "www.x.com"}
+                and re.fullmatch(r"/airoboticworld/status/\d+/?", urlsplit(link).path, re.I)):
+            record.update(status="published", published_at=post["sentAt"], external_link=link)
+            checkpoint(store, True)
+            log.info("event=launch_delivered x_url=%s", link)
+            return
+        if post.get("status") in {"error", "draft", "needs_approval"}:
+            record["status"] = "needs_review"
+            checkpoint(store, True)
+            reason = (post.get("error") or {}).get("message") or post["status"]
+            raise RuntimeError("Buffer launch delivery error: " + reason.replace(config.BUFFER_ACCESS_TOKEN or "\0", "[redacted]"))
+        if attempt < 4:
+            time.sleep(20)
+    raise RuntimeError(f"Buffer launch delivery unconfirmed: status={post.get('status', 'missing')}; no verified X permalink")
 
 
 def verified_draft(store: StateStore) -> bool:
@@ -340,6 +393,7 @@ def main() -> int:
     parser.add_argument("--verify-buffer", action="store_true", help="Read the configured Buffer X channel")
     parser.add_argument("--verify-live", action="store_true", help="Run cloud checks and create one unpublished draft")
     parser.add_argument("--verify-dedup", action="store_true", help="Check the persisted draft guard without network calls")
+    parser.add_argument("--controlled-launch", action="store_true", help="Publish the source-verified launch story once")
     parser.add_argument("--buffer-draft-image", type=Path, help="Upload an authorized local image to an unpublished Buffer draft")
     args = parser.parse_args()
     try:
@@ -364,14 +418,16 @@ def main() -> int:
         elif args.verify_buffer:
             print(buffer.verify_channel(require_x=True))
         else:
-            run(publish=args.publish, push=args.persist_git)
+            run(publish=args.publish or args.controlled_launch, push=args.persist_git, launch=args.controlled_launch)
     except Exception as exc:
         # External messages and response bodies can contain sensitive data.
         log.error("event=run_failed type=%s", type(exc).__name__)
-        if isinstance(exc, (ValueError, RuntimeError)) and type(exc).__module__ == "builtins":
+        if isinstance(exc, (ValueError, RuntimeError)):
             message = str(exc)
             if message.startswith(("Configure ", "Publishing requires", "TECH_", "All tech news feeds",
-                                   "Buffer image upload rejected", "Previous draft verification")):
+                                   "Buffer image upload rejected", "Previous draft verification",
+                                   "Buffer launch delivery", "Buffer rejected post", "Controlled launch",
+                                   "Source-verified launch", "Buffer free quota")):
                 log.error("%s", message)
         return 1
     return 0

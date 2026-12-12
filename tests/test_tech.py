@@ -76,7 +76,7 @@ def test_image_metadata_validation_and_rights(monkeypatch):
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}
-    create = Mock(status_code=200)
+    create = Mock(status_code=200, headers={})
     create.json.return_value = {"data": {"createPost": {"post": {"id": "post", "assets": [{"id": "img"}]}}}}
     send = Mock(side_effect=[upload, create, create])
     monkeypatch.setattr(buffer.requests, "post", send)

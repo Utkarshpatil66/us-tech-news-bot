@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import json
+import re
 from base64 import b64encode
 from typing import Any
 
@@ -12,6 +13,24 @@ from app import config
 from app.logging_setup import get_logger
 
 log = get_logger("x-news-bot.buffer")
+_free_remaining: dict[str, int] = {}
+_graphql_calls = 0
+
+
+def _buffer_request(query: dict, headers: dict, timeout: int) -> requests.Response:
+    global _graphql_calls
+    if _free_remaining and min(_free_remaining.values()) <= 1:
+        raise RuntimeError("Buffer free quota safety margin reached")
+    _graphql_calls += 1
+    response = requests.post(config.BUFFER_API_URL, headers=headers, json=query, timeout=timeout,
+                             allow_redirects=False)
+    limits = response.headers.get("RateLimit", "")
+    credits = max(0, int(response.headers.get("Buffer-RateLimit-Credits", "0")))
+    for window, remaining in re.findall(r'"(15m|24h|30d)"\s*;\s*r=(\d+)', limits):
+        _free_remaining[window] = max(0, int(remaining) - (credits if window != "15m" else 0))
+    if _free_remaining:
+        log.info("Buffer GraphQL calls=%d free_remaining=%s", _graphql_calls, _free_remaining)
+    return response
 
 
 def _gql_string(value: str) -> str:
@@ -34,7 +53,7 @@ def _gql(query: str, variables: dict | None = None) -> dict:
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
-            resp = requests.post(config.BUFFER_API_URL, headers=headers, json=body, timeout=20)
+            resp = _buffer_request(body, headers, 20)
             # Rate-limit
             if resp.status_code == 429:
                 wait = int(resp.headers.get("Retry-After", "10"))
@@ -198,11 +217,8 @@ def create_image_post(channel_id: str, headline: str, due_at: str | None, asset_
     }}
     """
     # A timed-out mutation might have succeeded. The caller holds its reservation.
-    response = requests.post(
-        config.BUFFER_API_URL,
-        headers={"Authorization": f"Bearer {config.BUFFER_ACCESS_TOKEN}"},
-        json={"query": query}, timeout=20, allow_redirects=False,
-    )
+    response = _buffer_request({"query": query},
+                               {"Authorization": f"Bearer {config.BUFFER_ACCESS_TOKEN}"}, 20)
     if response.status_code == 429:
         raise PostRejected("Buffer rate-limited post creation")
     if response.status_code != 200:
@@ -210,7 +226,8 @@ def create_image_post(channel_id: str, headline: str, due_at: str | None, asset_
     data = response.json()
     result = (data.get("data") or {}).get("createPost") or {}
     if result.get("message") and not data.get("errors"):
-        raise PostRejected("Buffer rejected post creation")
+        message = str(result["message"]).replace(config.BUFFER_ACCESS_TOKEN or "\0", "[redacted]")
+        raise PostRejected(f"Buffer rejected post creation: {message}")
     post = result.get("post") or {}
     if data.get("errors") or not post.get("id") or not any(
         asset.get("id") == asset_id for asset in post.get("assets") or []
@@ -221,7 +238,7 @@ def create_image_post(channel_id: str, headline: str, due_at: str | None, asset_
 
 def get_post_statuses(post_ids: list[str]) -> dict:
     fields = [
-        f"p{index}: post(input: {{id: {_gql_string(post_id)}}}) {{ id status dueAt sentAt externalLink }}"
+        f"p{index}: post(input: {{id: {_gql_string(post_id)}}}) {{ id status dueAt sentAt externalLink error {{ message }} }}"
         for index, post_id in enumerate(post_ids)
     ]
     return {post["id"]: post for post in _gql("query {" + " ".join(fields) + "}").values() if post}
