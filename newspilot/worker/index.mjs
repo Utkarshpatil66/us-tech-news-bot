@@ -57,7 +57,7 @@ async function repoSettings(env) {
   const vars=Object.fromEntries(result.variables.map(v=>[v.name,v.value]));
   return {enabled:vars.ENABLE_TECH_PUBLISHING==='true',emergency:vars.NEWSPILOT_EMERGENCY_STOP==='true',
     dailyLimit:Number(vars.TECH_DAILY_LIMIT||defaults.dailyLimit),aiLimit:Number(vars.TECH_AI_DAILY_LIMIT||defaults.aiLimit),
-    importance:Number(vars.TECH_IMPORTANCE_THRESHOLD||defaults.importance)};
+    importance:Number(vars.TECH_IMPORTANCE_THRESHOLD||defaults.importance), timezone:vars.BOT_TIMEZONE||'UTC'};
 }
 async function setVariable(env,name,value) {
   const path='/actions/variables/'+name;
@@ -129,6 +129,21 @@ function cleanPost(p) {
     article_urls:(Array.isArray(p.article_urls)?p.article_urls:[]).slice(0,4).map(safeUrl).filter(Boolean),
     image:{url:safeUrl(image.url),article_url:safeUrl(image.article_url),permission_url:safeUrl(image.permission_url),credit:clean(image.credit,140)}};
 }
+function dayAt(now,timezone) {
+  const parts=new Intl.DateTimeFormat('en',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:timezone}).formatToParts(now);
+  return ['year','month','day'].map(type=>parts.find(part=>part.type===type)?.value).join('-');
+}
+export function publishingCapacity(settings,posts,aiUsage,bufferRemaining,now=new Date()) {
+  const pacific=dayAt(now,'America/Los_Angeles');
+  const batches=aiUsage[pacific]||0;
+  if(!settings.enabled||settings.emergency)return {batches,estimate:0};
+  if(!Number.isFinite(bufferRemaining))return {batches,estimate:undefined};
+  const day=dayAt(now,settings.timezone||'UTC');
+  const todays=posts.filter(p=>p.day===day&&p.status!=='rejected');
+  const ceiling=todays.some(p=>p.controlled_launch)?1:settings.dailyLimit;
+  return {batches,estimate:Math.max(0,Math.min(ceiling-todays.length,settings.aiLimit-batches,
+    Math.floor((bufferRemaining-1)/5)))};
+}
 async function dashboard(env) {
   const [work,runs,settings,doc,ledger,audits]=await Promise.all([
     gh(env,'/actions/workflows/news_bot.yml'),gh(env,'/actions/workflows/news_bot.yml/runs?per_page=50'),
@@ -141,7 +156,8 @@ async function dashboard(env) {
       duration:r.status==='completed'&&r.run_started_at?Math.max(0,Math.round((Date.parse(r.updated_at)-Date.parse(r.run_started_at))/1000)):undefined,
       url:r.html_url};
   });
-  const posts=(state.tech_news?.posts||[]).slice(-200);
+  const desk=state.tech_news||{};
+  const posts=(desk.posts||[]).slice(-200);
   const latest=new Map(posts.map(p=>[p.cluster_id,p]));
   const stories=(ledger?.stories||[]).map(story=>{
     const match=latest.get(story.id);
@@ -149,10 +165,12 @@ async function dashboard(env) {
     const status={published:'published',needs_review:'failed',rejected:'failed',pending:'pending',scheduled:'scheduled'}[match.status];
     return {...story,status:status||story.status,image:safeUrl(match.image?.url)||story.image};
   });
+  const bufferRemaining=ledger?.runs.find(r=>r.bufferRemaining!=null)?.bufferRemaining;
+  const capacity=publishingCapacity(settings,desk.posts||[],desk.ai_usage||{},bufferRemaining);
   return {private:true,updated:new Date().toISOString(),workflow:work.state,settings,
     runs:rows,posts:posts.map(cleanPost),stories,
     days:Object.fromEntries(Object.entries(ledger?.days||{}).map(([day,{_ids,...counts}])=>[day,counts])),
-    bufferRemaining:ledger?.runs.find(r=>r.bufferRemaining!=null)?.bufferRemaining,
+    bufferRemaining, geminiBatchesPacific:capacity.batches, estimatedCapacity:capacity.estimate,
     audit:audits.keys.map(item=>item.metadata).filter(Boolean)};
 }
 export default {async fetch(request,env) {

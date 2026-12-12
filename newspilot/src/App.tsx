@@ -3,7 +3,7 @@ import { Activity, ArrowDownRight, ArrowLeft, ArrowRight, ArrowUpRight, BarChart
 import { BRAND, display, formatDate, health, imageUrl, isDelivered, nextSchedule, privateRequest, publicDashboard, readPublicCache, safeUrl, utcDay, xPermalink, type Dashboard, type Post, type Run, type Story } from './data';
 
 type Tab = 'Home' | 'News' | 'Posts' | 'Analytics' | 'Settings';
-type Sheet = { title:string; description?:string; action?:string; value?:number; url?:string; image?:string; details?: [string,string][] };
+type Sheet = { title:string; description?:string; action?:string; value?:number; url?:string; image?:string; imageOnly?:boolean; details?: [string,string][] };
 const tabs: [Tab,LucideIcon][] = [['Home',Compass],['News',Newspaper],['Posts',Layers3],['Analytics',BarChart3],['Settings',Settings]];
 const rangeLabels = ['Today','7 days','30 days','All time'];
 const statusLabel = (status:string) => ({published:'Delivered',scheduled:'Scheduled in Buffer',pending:'Delivery uncertain',needs_review:'Needs review',rejected:'Rejected',failure:'Failed',image_unavailable:'Image unavailable',success:'Succeeded'}[status] || status.replaceAll('_',' '));
@@ -70,8 +70,8 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
     {label:'Stories discovered',value:daily?.discovered,icon:Newspaper,note:'Today · tracked stories',color:'mint'},
     {label:'Delivery success',value:decided.length?Math.round(100*decided.filter(isDelivered).length/decided.length):undefined,unit:'%',icon:ShieldCheck,note:'Of recorded delivery outcomes',color:'blue'},
     {label:'Buffer remaining',value:data?.bufferRemaining,icon:Layers3,note:'Latest reported 30-day quota',color:'mint'},
-    {label:'Gemini usage',value:daily?.gemini_batches,icon:Sparkles,note:'Editorial batches · UTC',color:'violet'},
-    {label:'Publishing capacity',value:data?.settings.dailyLimit!=null?Math.max(0,data.settings.dailyLimit-posts.filter(p=>['published','pending','scheduled','needs_review'].includes(p.status)&&(p.scheduled_at||p.published_at)&&utcDay((p.scheduled_at||p.published_at)!)===utcDay()).length):undefined,icon:Gauge,note:'Estimated from the daily ceiling',color:'blue'}
+    {label:'Gemini usage',value:data?.geminiBatchesPacific,icon:Sparkles,note:'Live editorial batches · Pacific day',color:'violet'},
+    {label:'Publishing capacity',value:data?.estimatedCapacity,icon:Gauge,note:'Estimate based on quotas and ceiling',color:'blue'}
   ];
   const activity=[
     ...posts.map(p=>({at:p.published_at||p.scheduled_at||'',label:p.headline,sub:deliveryLabel(p),show:()=>open(postSheet(p)),icon:Zap})),
@@ -117,7 +117,7 @@ function Posts({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
     <Filters values={['All',...statuses]} current={status} onChange={setStatus} label="Publishing status"/>
     <Filters values={rangeLabels} current={range} onChange={setRange} label="Publishing date"/>
     <div className="post-grid">{results.map((p,i)=><article className="post glass" key={p.external_link||i}>
-      <div className="post-image"><ImageView url={imageUrl(p)} alt="Attached post image" onClick={()=>open(postSheet(p))}/><div className="post-flag"><Flag tone={isDelivered(p)?'good':'warning'}>{deliveryLabel(p)}</Flag></div></div>
+      <div className="post-image"><ImageView url={imageUrl(p)} alt="Attached post image" onClick={()=>open({title:'Attached post image',image:imageUrl(p),imageOnly:true})}/><div className="post-flag"><Flag tone={isDelivered(p)?'good':'warning'}>{deliveryLabel(p)}</Flag></div></div>
       <div className="post-body"><small>{formatDate(p.published_at||p.scheduled_at)}</small><h2>{p.headline}</h2>
       <div className="button-row">{xPermalink(p)&&<a className="button" href={xPermalink(p)} target="_blank" rel="noreferrer">Open on X <ExternalLink size={13}/></a>}
       {safeUrl(p.verified_source||p.image?.article_url||p.article_urls?.[0])&&<a className="button quiet" href={safeUrl(p.verified_source||p.image?.article_url||p.article_urls?.[0])} target="_blank" rel="noreferrer">Original source <ArrowUpRight size={13}/></a>}
@@ -226,7 +226,7 @@ function BottomSheet({sheet,close,action}:{sheet:Sheet;close:()=>void;action:(na
   const dialog=useRef<HTMLDialogElement>(null), start=useRef<number|null>(null);
   const [value,setValue]=useState(sheet.value),[status,setStatus]=useState(''),[busy,setBusy]=useState(false),[failed,setFailed]=useState(false);
   useEffect(()=>{const d=dialog.current;d?.showModal();return()=>d?.close();},[]);
-  return <dialog className="bottom-sheet" ref={dialog} aria-labelledby="sheet-title" onCancel={e=>{e.preventDefault();if(!busy)close();}} onClick={e=>{if(e.target===e.currentTarget&&!busy)close();}}>
+  return <dialog className={'bottom-sheet'+(sheet.imageOnly?' media-sheet':'')} ref={dialog} aria-labelledby="sheet-title" onCancel={e=>{e.preventDefault();if(!busy)close();}} onClick={e=>{if(e.target===e.currentTarget&&!busy)close();}}>
     <div className="sheet-inner">
       <div className="sheet-grab" onPointerDown={e=>{start.current=e.clientY;e.currentTarget.setPointerCapture(e.pointerId);}} onPointerUp={e=>{if(!busy&&start.current!=null&&e.clientY-start.current>38)close();start.current=null;}}><span/></div>
       <button className="sheet-x icon-button" aria-label="Close details" onClick={close} disabled={busy}><X size={18}/></button>

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{addTelemetry,validControl} from './index.mjs';
+import worker,{addTelemetry,publishingCapacity,validControl} from './index.mjs';
 
 const store=new Map();
 const env={
@@ -35,6 +35,14 @@ test('only permitted control inputs are accepted',()=>{
   assert.equal(validControl({action:'importance',value:74}),false);
   assert.equal(validControl({action:'importance',value:80}),true);
   assert.equal(validControl({action:'run',url:'https://example.com'}),false);
+});
+test('capacity respects daily reservations, Pacific usage, and reported free Buffer quota',()=>{
+  const settings={enabled:true,dailyLimit:5,aiLimit:10,timezone:'UTC'};
+  const now=new Date('2026-12-12T02:00:00Z');
+  const posts=[{day:'2026-12-12',status:'pending'}];
+  assert.deepEqual(publishingCapacity(settings,posts,{'2026-12-11':8},6,now),{batches:8,estimate:1});
+  assert.equal(publishingCapacity(settings,posts,{},undefined,now).estimate,undefined);
+  assert.equal(publishingCapacity(settings,[{...posts[0],controlled_launch:true}],{},1000,now).estimate,0);
 });
 test('telemetry is authenticated, bounded and idempotent',async()=>{
   const started=new Date().toISOString();

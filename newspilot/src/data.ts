@@ -4,7 +4,7 @@ export type Run = { id: string; trigger: string; status: string; started: string
 export type Story = { id: string; title: string; source: string; url?: string; firstSeen: string; status: string; score?: number; image?: string; reason?: string; company?: string; category?: string };
 export type Post = { headline: string; status: string; scheduled_at?: string; published_at?: string; external_link?: string; article_urls?: string[]; verified_source?: string; image?: { url?: string; article_url?: string; permission_url?: string; credit?: string }; error?: string };
 export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimit?: number; aiLimit?: number; importance?: number; monitoring?: boolean };
-export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number };
+export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number };
 export const API = new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 
