@@ -15,6 +15,7 @@ on:
           - verify-dedup
           - controlled-launch
           - verify-launch-delivery
+          - newspilot-run
         default: dry-run
 
 permissions:
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   run:
-    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.ENABLE_TECH_PUBLISHING == 'true')
+    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.NEWSPILOT_EMERGENCY_STOP != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -50,6 +51,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
           PUBLISHING_ENABLED: ${{ vars.ENABLE_TECH_PUBLISHING }}
+          EMERGENCY_STOP: ${{ vars.NEWSPILOT_EMERGENCY_STOP }}
+          NEWSPILOT_TELEMETRY_PATH: ${{ runner.temp }}/newspilot.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -64,10 +67,26 @@ jobs:
             TECH_DAILY_LIMIT=1 python -m app.tech --controlled-launch --persist-git
           elif [[ "$MODE" == verify-launch-delivery ]]; then
             python -m app.tech --verify-buffer --persist-git
-          elif [[ "$EVENT_NAME" == schedule ]]; then
-            python -m app.tech --publish --persist-git
+          elif [[ "$MODE" == newspilot-run || "$EVENT_NAME" == schedule ]]; then
+            if [[ "$EMERGENCY_STOP" == true ]]; then
+              echo "::notice::Emergency stop is active"
+            elif [[ "$PUBLISHING_ENABLED" == true ]]; then
+              python -m app.tech --publish --persist-git
+            else
+              python -m app.tech --monitor-only
+            fi
           else
             python -m app.tech
+          fi
+      - name: Send private NewsPilot telemetry
+        if: always()
+        env:
+          NEWSPILOT_TELEMETRY_PATH: ${{ runner.temp }}/newspilot.json
+          NEWSPILOT_INGEST_URL: ${{ secrets.NEWSPILOT_INGEST_URL }}
+          NEWSPILOT_INGEST_KEY: ${{ secrets.NEWSPILOT_INGEST_KEY }}
+        run: |
+          if [[ -n "$NEWSPILOT_INGEST_URL" && -n "$NEWSPILOT_INGEST_KEY" ]]; then
+            python -m app.telemetry || echo "::warning::NewsPilot telemetry is unavailable"
           fi
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode == 'verify-live'

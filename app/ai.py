@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 import requests
+from app import telemetry
 
 from app import config, editorial
 from app.logging_setup import get_logger
@@ -198,6 +199,7 @@ def _chat_gemini_once(
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
+            telemetry.count("gemini_requests")
             resp = requests.post(url, headers=headers, json=body, timeout=30)
             if resp.status_code == 429:
                 mark_rate_limited(model)

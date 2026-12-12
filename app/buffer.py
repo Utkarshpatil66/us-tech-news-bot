@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from app import config
+from app import config, telemetry
 from app.logging_setup import get_logger
 
 log = get_logger("x-news-bot.buffer")
@@ -22,6 +22,7 @@ def _buffer_request(query: dict, headers: dict, timeout: int) -> requests.Respon
     if _free_remaining and min(_free_remaining.values()) <= 1:
         raise RuntimeError("Buffer free quota safety margin reached")
     _graphql_calls += 1
+    telemetry.count("buffer_calls")
     response = requests.post(config.BUFFER_API_URL, headers=headers, json=query, timeout=timeout,
                              allow_redirects=False)
     limits = response.headers.get("RateLimit", "")
@@ -29,6 +30,7 @@ def _buffer_request(query: dict, headers: dict, timeout: int) -> requests.Respon
     for window, remaining in re.findall(r'"(15m|24h|30d)"\s*;\s*r=(\d+)', limits):
         _free_remaining[window] = max(0, int(remaining) - (credits if window != "15m" else 0))
     if _free_remaining:
+        telemetry.remaining(_free_remaining.get("30d"))
         log.info("Buffer GraphQL calls=%d free_remaining=%s", _graphql_calls, _free_remaining)
     return response
 
@@ -171,6 +173,7 @@ def upload_image(organization_id: str, content: bytes, extension: str) -> str:
         "Upload-Metadata": metadata,
     }
     for attempt in range(3):
+        telemetry.count("image_uploads")
         response = requests.post(
             "https://uploads.buffer.com/uploads", headers=headers, data=content,
             timeout=25, allow_redirects=False,

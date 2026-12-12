@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from app import ai, buffer, config
+from app import ai, buffer, config, telemetry
 from app.clustering import cluster_articles
 from app.content import duplicate_development, publication_time, story_problem
 from app.database import StateStore, _today_key
@@ -22,7 +22,7 @@ from app.news import collect_articles
 from app.normalize import normalize_title, title_hash
 from app.scheduler import format_due_at
 from app.tech_feeds import FEEDS
-from app.tech_media import is_official, models, select_media, validate_image
+from app.tech_media import is_official, models, select_media, subjects, validate_image
 from app.validate import assert_no_links_or_sources
 
 log = get_logger(__name__)
@@ -54,7 +54,8 @@ def candidates(articles: list[dict], history: list[dict], now: datetime) -> list
         and (item["tier"] < 3 or item["source"].casefold() in TRUSTED_PUBLISHERS)
     ]
     eligible.sort(key=lambda item: item["tier"])
-    unique, _ = dedupe_by_url(eligible)
+    unique, repeated_urls = dedupe_by_url(eligible)
+    telemetry.count("duplicates", repeated_urls)
     clusters = cluster_articles(unique)
     fresh = []
     for cluster in clusters:
@@ -63,6 +64,8 @@ def candidates(articles: list[dict], history: list[dict], now: datetime) -> list
             or any(duplicate_development(item["title"], title) for title in seen_titles if title)
             for item in cluster["articles"]
         ):
+            telemetry.count("duplicates")
+            telemetry.story(cluster, "duplicate")
             continue
         cluster["articles"].sort(key=lambda item: item["tier"])
         fresh.append(cluster)
@@ -71,7 +74,11 @@ def candidates(articles: list[dict], history: list[dict], now: datetime) -> list
         any(article["tier"] == 1 for article in item["articles"]),
         item["source_count"], item["first_detected"],
     ), reverse=True)
-    return fresh[:12]
+    shortlisted = fresh[:12]
+    telemetry.count("discovered", len(fresh))
+    for cluster in shortlisted:
+        telemetry.story(cluster, "discovered")
+    return shortlisted
 
 
 def decisions(stories: list[dict], history: list[dict], threshold: int) -> list[tuple[int, bool, dict, str]]:
@@ -106,6 +113,8 @@ verbatim supporting phrase of at least four words from the title or excerpt)."""
             "prior_headlines": [post.get("headline") or post.get("text", "") for post in history[-80:]],
         }, ensure_ascii=False),
     }]
+    if config.AI_PROVIDER == "gemini":
+        telemetry.count("gemini_batches")
     result = ai._extract_json(ai._chat(messages, temperature=0.1, max_tokens=3500))
     if not isinstance(result, list):
         raise ValueError("Editorial provider returned an invalid decision array")
@@ -140,6 +149,13 @@ verbatim supporting phrase of at least four words from the title or excerpt)."""
         except ValueError:
             continue
         selected.append((score, decision.get("breaking") is True, by_id.pop(story_id), headline))
+    telemetry.count("selected", len(selected))
+    telemetry.count("rejected", len(stories)-len(selected))
+    for candidate in by_id.values():
+        telemetry.story(candidate, "rejected")
+    for score, _, candidate, headline in selected:
+        company = next(iter(subjects(candidate, headline)["companies"]), "")
+        telemetry.story(candidate, "selected", score=score, company=company)
     return sorted(selected, key=lambda item: (item[1], item[0], item[2]["first_detected"]), reverse=True)
 
 
@@ -232,6 +248,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
     config.ENABLE_ARTICLE_IMAGES = True
     config.ENABLE_IMAGES = True
     articles, stats = collect_articles(FEEDS)
+    telemetry.count("feed_failures", stats.get("failed", 0))
     if not stats["succeeded"]:
         raise RuntimeError("All tech news feeds failed")
     stories = candidates(articles, history, now)
@@ -264,6 +281,8 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             or duplicate_development(headline, post.get("headline") or post.get("text", ""))
             for post in history
         ):
+            telemetry.count("duplicates")
+            telemetry.story(story, "duplicate")
             continue
         variants = models(headline)
         official_sources = [
@@ -281,9 +300,12 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             media_story["articles"] = [original, *story["articles"]]
         media = select_media(media_story, headline, permissions, cache)
         if media is None:
+            telemetry.count("image_unavailable")
+            telemetry.story(story, "image_unavailable", reason="No authorized matching image")
             log.info("event=skipped reason=no_authorized_image headline=%s", headline)
             continue
         attribution, content, extension = media
+        telemetry.story(story, "selected", image=attribution.get("url"))
         if not publish:
             log.info("event=dry_run score=%d headline=%s image=%s", score, headline, attribution["url"])
             return headline, content, extension
@@ -322,11 +344,13 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         try:
             post = buffer.create_image_post(context["channel_id"], published_headline, format_due_at(due), asset_id)
         except buffer.PostRejected:
+            telemetry.story(story, "failed", reason="Buffer rejected the submission")
             record["status"] = "rejected"
             checkpoint(store, push)
             raise
         record.update(status="scheduled", buffer_id=post["id"], scheduled_at=post.get("dueAt") or due.isoformat())
         checkpoint(store, push)
+        telemetry.story(story, "scheduled", image=attribution.get("url"))
         log.info("event=scheduled story=%s buffer_id=%s", story["cluster_id"], post["id"])
         if launch:
             log.info("event=launch_submission headline=%s image=%s", headline, attribution["url"])
@@ -427,12 +451,20 @@ def main() -> int:
     parser.add_argument("--publish", action="store_true", help="Schedule eligible image posts through Buffer")
     parser.add_argument("--persist-git", action="store_true", help="Checkpoint state to the checked-out GitHub branch")
     parser.add_argument("--verify-buffer", action="store_true", help="Read the configured Buffer X channel")
+    parser.add_argument("--monitor-only", action="store_true", help="Discover stories without AI or publishing")
     parser.add_argument("--verify-live", action="store_true", help="Run cloud checks and create one unpublished draft")
     parser.add_argument("--verify-dedup", action="store_true", help="Check the persisted draft guard without network calls")
     parser.add_argument("--controlled-launch", action="store_true", help="Publish the source-verified launch story once")
     parser.add_argument("--buffer-draft-image", type=Path, help="Upload an authorized local image to an unpublished Buffer draft")
     args = parser.parse_args()
     try:
+        if args.monitor_only:
+            articles, stats = collect_articles(FEEDS)
+            telemetry.count("feed_failures", stats.get("failed", 0))
+            if not stats["succeeded"]:
+                raise RuntimeError("All tech news feeds failed")
+            candidates(articles, [], datetime.now(timezone.utc))
+            return 0
         if args.verify_live:
             return 0 if verify_live() else 1
         if args.verify_dedup:
@@ -465,6 +497,7 @@ def main() -> int:
         else:
             run(publish=args.publish or args.controlled_launch, push=args.persist_git, launch=args.controlled_launch)
     except Exception as exc:
+        telemetry.error(type(exc).__name__)
         # External messages and response bodies can contain sensitive data.
         log.error("event=run_failed type=%s", type(exc).__name__)
         if isinstance(exc, (ValueError, RuntimeError)):
@@ -479,4 +512,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    code = main()
+    telemetry.finish(code)
+    raise SystemExit(code)

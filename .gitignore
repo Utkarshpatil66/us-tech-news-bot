@@ -33,3 +33,10 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.log
+
+# NewsPilot local dependencies and private configuration
+node_modules/
+.wrangler/
+.dev.vars*
+!*.dev.vars.example
+newspilot/wrangler.jsonc
