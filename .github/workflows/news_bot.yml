@@ -3,6 +3,7 @@ name: news-bot
 on:
   schedule:
     - cron: "3,15,27,39,51 * * * *"
+      timezone: "Etc/UTC"
   workflow_dispatch:
     inputs:
       mode:
