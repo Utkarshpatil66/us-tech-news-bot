@@ -19,7 +19,7 @@ from app.news import collect_articles
 from app.normalize import normalize_title, title_hash
 from app.scheduler import format_due_at
 from app.tech_feeds import FEEDS
-from app.tech_media import approved_media, image_rights, validate_image
+from app.tech_media import headline_card, select_media, validate_image
 from app.validate import assert_no_links_or_sources
 
 log = get_logger(__name__)
@@ -38,7 +38,7 @@ def bounded_env(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
-def candidates(articles: list[dict], history: list[dict], now: datetime, permissions: dict | None = None) -> list[dict]:
+def candidates(articles: list[dict], history: list[dict], now: datetime) -> list[dict]:
     seen_urls = {url for post in history for url in post.get("article_urls", [])}
     seen_titles = {post.get("title") or post.get("headline") or post.get("text", "") for post in history}
     eligible = [
@@ -53,10 +53,6 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, permiss
     clusters = cluster_articles(unique)
     fresh = []
     for cluster in clusters:
-        if permissions is not None and not any(
-            image_rights(item["canonical_url"], permissions) for item in cluster["articles"]
-        ):
-            continue
         if any(
             item["canonical_url"] in seen_urls
             or any(duplicate_development(item["title"], title) for title in seen_titles if title)
@@ -179,7 +175,7 @@ def reconcile(posts: list[dict], now: datetime) -> bool:
     return needs_review
 
 
-def run(*, publish: bool = False, push: bool = False) -> None:
+def run(*, publish: bool = False, push: bool = False) -> tuple[str, bytes, str] | None:
     now = datetime.now(timezone.utc)
     daily_limit = bounded_env("TECH_DAILY_LIMIT", 5, 1, 10)
     ai_limit = bounded_env("TECH_AI_DAILY_LIMIT", 35, 1, 120)
@@ -209,15 +205,12 @@ def run(*, publish: bool = False, push: bool = False) -> None:
         log.info("event=quota_reached day=%s", day)
         return
     permissions = json.loads((config.DATA_DIR / "tech_image_permissions.json").read_text(encoding="utf-8"))
-    if publish and not permissions:
-        log.info("event=skipped reason=no_image_permissions")
-        return
     config.ENABLE_ARTICLE_IMAGES = True
     config.ENABLE_IMAGES = True
     articles, stats = collect_articles(FEEDS)
     if not stats["succeeded"]:
         raise RuntimeError("All tech news feeds failed")
-    stories = candidates(articles, history, now, permissions if publish else None)
+    stories = candidates(articles, history, now)
     log.info("event=discovery articles=%d candidates=%d feeds_failed=%d", len(articles), len(stories), stats["failed"])
     if not stories:
         return
@@ -227,7 +220,10 @@ def run(*, publish: bool = False, push: bool = False) -> None:
     if publish:
         desk["ai_usage"] = {day: usage.get(day, 0) + 1}
         checkpoint(store, push)
-    for score, breaking, story, headline in decisions(stories, history, threshold):
+    selected = decisions(stories, history, threshold)
+    log.info("event=editorial_complete provider=%s model=%s eligible=%d", config.AI_PROVIDER, config.GEMINI_MODEL, len(selected))
+    cache = desk.setdefault("reusable_media", {})
+    for score, breaking, story, headline in selected:
         fingerprint = title_hash(normalize_title(headline))
         if any(
             post.get("fingerprint") == fingerprint
@@ -235,14 +231,10 @@ def run(*, publish: bool = False, push: bool = False) -> None:
             for post in history
         ):
             continue
-        media = approved_media(story["articles"], permissions)
-        if not media:
-            log.info("event=skipped reason=no_approved_image story=%s headline=%s", story["cluster_id"], headline)
-            continue
-        attribution, content, extension = media
+        attribution, content, extension = select_media(story, headline, permissions, cache)
         if not publish:
             log.info("event=dry_run score=%d headline=%s image=%s", score, headline, attribution["url"])
-            return
+            return headline, content, extension
         context = buffer.verify_channel(require_x=True)
         queue = buffer.get_scheduled_posts(context["organization_id"], context["channel_id"])
         if len(queue) >= 10:
@@ -281,6 +273,60 @@ def run(*, publish: bool = False, push: bool = False) -> None:
     if publish:
         desk["last_reviewed_batch"] = batch
         checkpoint(store, push)
+    return None
+
+
+def verified_draft(store: StateStore) -> bool:
+    prior = store.data.get("draft_verification") or {}
+    if prior.get("status") == "draft":
+        log.info("event=duplicate_draft_prevented buffer_id=%s", prior["buffer_id"])
+        return True
+    if prior.get("status") == "pending":
+        raise RuntimeError("Previous draft verification requires Buffer reconciliation")
+    return False
+
+
+def verify_live() -> bool:
+    """Exercise the live services and state checkpoint without scheduling to X."""
+    if not config.BUFFER_CHANNEL_ID:
+        raise ValueError("Configure BUFFER_CHANNEL_ID before live verification")
+    store = StateStore()
+    store.load()
+    if verified_draft(store):
+        return True
+    sample = None
+    editorial_error = False
+    try:
+        sample = run()
+    except Exception as exc:
+        log.error("event=editorial_verification_failed type=%s", type(exc).__name__)
+        editorial_error = True
+    context = buffer.verify_channel(require_x=True)
+    log.info("event=verified_x_channel name=%s", context["channel_name"])
+    headline = "US Tech News unpublished integration verification"
+    content, extension = headline_card(headline), "png"
+    if sample:
+        sample_headline, content, extension = sample
+        Path(f"verification-preview.{extension}").write_bytes(content)
+        log.info("event=live_sample headline=%s", sample_headline)
+    asset = buffer.upload_image(context["organization_id"], content, extension)
+    store.data["draft_verification"] = {"status": "pending"}
+    checkpoint(store, True)
+    try:
+        draft = buffer.create_image_post(context["channel_id"], headline, None, asset)
+    except buffer.PostRejected:
+        store.data["draft_verification"]["status"] = "rejected"
+        checkpoint(store, True)
+        raise
+    if draft.get("status") != "draft":
+        raise RuntimeError("Buffer did not confirm unpublished draft status")
+    store.data["draft_verification"] = {"status": "draft", "buffer_id": draft["id"]}
+    checkpoint(store, True)
+    store.load()
+    if store.data["draft_verification"]["status"] != "draft":
+        raise RuntimeError("Draft verification checkpoint could not be loaded")
+    log.info("event=draft_verified image_attached=true state_checkpoint=true buffer_id=%s", draft["id"])
+    return not editorial_error
 
 
 def main() -> int:
@@ -288,9 +334,17 @@ def main() -> int:
     parser.add_argument("--publish", action="store_true", help="Schedule eligible image posts through Buffer")
     parser.add_argument("--persist-git", action="store_true", help="Checkpoint state to the checked-out GitHub branch")
     parser.add_argument("--verify-buffer", action="store_true", help="Read the configured Buffer X channel")
+    parser.add_argument("--verify-live", action="store_true", help="Run cloud checks and create one unpublished draft")
+    parser.add_argument("--verify-dedup", action="store_true", help="Check the persisted draft guard without network calls")
     parser.add_argument("--buffer-draft-image", type=Path, help="Upload an authorized local image to an unpublished Buffer draft")
     args = parser.parse_args()
     try:
+        if args.verify_live:
+            return 0 if verify_live() else 1
+        if args.verify_dedup:
+            store = StateStore()
+            store.load()
+            return 0 if verified_draft(store) else 1
         if args.buffer_draft_image:
             image = args.buffer_draft_image
             if image.stat().st_size > 5_000_000:
@@ -312,7 +366,8 @@ def main() -> int:
         log.error("event=run_failed type=%s", type(exc).__name__)
         if isinstance(exc, (ValueError, RuntimeError)) and type(exc).__module__ == "builtins":
             message = str(exc)
-            if message.startswith(("Configure ", "Publishing requires", "TECH_", "All tech news feeds")):
+            if message.startswith(("Configure ", "Publishing requires", "TECH_", "All tech news feeds",
+                                   "Buffer image upload rejected", "Previous draft verification")):
                 log.error("%s", message)
         return 1
     return 0

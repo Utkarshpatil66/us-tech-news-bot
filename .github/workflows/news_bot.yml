@@ -6,11 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Dry run the editorial pipeline or verify the Buffer X channel"
+        description: "Dry run, check the X channel, or verify with one unpublished draft"
         type: choice
         options:
           - dry-run
           - verify-buffer
+          - verify-live
+          - verify-dedup
         default: dry-run
 
 permissions:
@@ -45,16 +47,28 @@ jobs:
           TECH_IMPORTANCE_THRESHOLD: ${{ vars.TECH_IMPORTANCE_THRESHOLD || '75' }}
           EVENT_NAME: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
+          PUBLISHING_ENABLED: ${{ vars.ENABLE_TECH_PUBLISHING }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           if [[ "$MODE" == verify-buffer ]]; then
             python -m app.tech --verify-buffer
+          elif [[ "$MODE" == verify-live && "$PUBLISHING_ENABLED" == false ]]; then
+            python -m app.tech --verify-live
+          elif [[ "$MODE" == verify-dedup ]]; then
+            python -m app.tech --verify-dedup
           elif [[ "$EVENT_NAME" == schedule ]]; then
             python -m app.tech --publish --persist-git
           else
             python -m app.tech
           fi
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'verify-live'
+        with:
+          name: verification-preview
+          path: verification-preview.*
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Report failure
         if: failure()
         run: echo "::error::News bot failed. Check the run log and reconcile any pending Buffer reservation before retrying a story."

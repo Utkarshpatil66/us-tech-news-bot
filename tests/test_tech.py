@@ -107,10 +107,8 @@ def test_durable_reservation_precedes_api_and_survives_failure(tmp_path, monkeyp
         monkeypatch.setattr(tech.config, key, value)
     monkeypatch.setattr(tech, "collect_articles", Mock(return_value=([item], {"succeeded": 1, "failed": 0})))
     monkeypatch.setattr(tech, "decisions", lambda stories, *_: [(95, True, stories[0], item["title"])])
-    monkeypatch.setattr(tech, "approved_media", lambda *_: ({"url": "https://example.com/news.png"}, b"png", "png"))
-    (tmp_path / "tech_image_permissions.json").write_text(
-        json.dumps({item["canonical_url"]: {"rights": "permission"}}), encoding="utf-8",
-    )
+    monkeypatch.setattr(tech, "select_media", lambda *_: ({"url": "https://example.com/news.png"}, b"png", "png"))
+    (tmp_path / "tech_image_permissions.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(tech.config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(tech, "checkpoint", lambda store, push: store.save())
     monkeypatch.setattr(buffer, "verify_channel", lambda **_: {"organization_id": "org", "channel_id": "channel"})
@@ -146,3 +144,35 @@ def test_reconcile_records_publication_time(monkeypatch):
     assert not tech.reconcile([entry], now)
     assert entry["status"] == "published"
     assert entry["published_at"] == now.isoformat()
+
+
+def test_media_reuses_exact_product_lookup_and_falls_back_to_card(monkeypatch):
+    title = "Apple introduces iPhone 19 for customers in the United States"
+    story = {"articles": [{**sample_article(datetime.now(timezone.utc)), "title": title}]}
+    asset = {"url": "https://upload.wikimedia.org/example.jpg", "rights": "CC0"}
+    lookup = Mock(return_value=asset)
+    monkeypatch.setattr(tech_media, "commons_product", lookup)
+    monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
+    cache = {}
+    for _ in range(2):
+        assert tech_media.select_media(story, title, {}, cache)[0]["rights"] == "CC0"
+    lookup.assert_called_once_with("iPhone 19")
+    attribution, content, extension = tech_media.select_media(
+        story, title.replace("introduces", "recalls"), {}, cache,
+    )
+    assert attribution["kind"] == "headline_card"
+    assert extension == tech_media.validate_image(content) == "png"
+
+
+def test_draft_dedupe_guard_uses_persisted_status(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    store.load()
+    assert not tech.verified_draft(store)
+    store.data["draft_verification"] = {"status": "pending"}
+    with pytest.raises(RuntimeError):
+        tech.verified_draft(store)
+    store.data["draft_verification"] = {"status": "draft", "buffer_id": "id"}
+    store.save()
+    reloaded = StateStore(store.path)
+    reloaded.load()
+    assert tech.verified_draft(reloaded)

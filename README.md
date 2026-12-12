@@ -38,7 +38,7 @@ Official RSS + Google News RSS
 
 ## Image permissions
 
-The checked-in [image permissions file](data/tech_image_permissions.json) starts empty. Public RSS thumbnails and Open Graph metadata do not establish permission to republish. With an empty file, the bot can rank stories and show proposed copy in a dry run but skips public posting.
+The [image permissions file](data/tech_image_permissions.json) can be empty. Public RSS thumbnails and Open Graph metadata do not establish permission to republish. The bot checks documented announcement images first, then reusable assets keyed as `asset:Exact subject` with an `image_url`, rights, permission URL, and credit. For supported product launches, it checks Commons for exact-model public-domain or CC0 photos without attribution requirements, caching results and misses. Its fallback is an original Pillow headline card.
 
 Add entries for exact canonical article URLs or, when your license covers future images, a publisher's HTTPS path ending in `/` with an exact `image_host` for its licensed CDN. Each entry requires `rights`, `permission_url`, and `credit`. An exact article entry can specify `image_url` to use an approved press asset for that article. Otherwise the bot checks the story's Open Graph or Twitter image first and then its RSS thumbnail. Official sources take priority within a story. Use section-wide permission only if it covers the qualifying announcement and thumbnail images, redistribution through Buffer and X, and the requested credit treatment. Use assets whose terms allow the headline-only post format.
 
@@ -80,7 +80,7 @@ The bot commits a reservation before creating a Buffer post. A timeout or uncert
 
 Expected cost is **₹0/month** with a public GitHub repository, standard Ubuntu runners, a Gemini Free project and Buffer Free within quota. There are about 3,600 scheduled checks in a 30-day month. Private GitHub Free repositories have 2,000 included minutes and can exhaust that allowance at this cadence. Gemini limits depend on model and project. Buffer Free allows 10 queued posts per channel and includes 1,000 GraphQL requests per connected channel per 30 days, up to 3,000. Shared usage, repeated API failures, or higher posting caps reduce the margin. File uploads have separate limits. [GitHub billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Buffer pricing](https://buffer.com/pricing) · [Buffer API limits](https://developers.buffer.com/guides/api-limits.html)
 
-Enabled scheduled runs skip Gemini when no fresh candidate has documented image permission, and skip Buffer creation when no image validates. Previously scheduled posts can still incur Buffer delivery-status lookups. Keep `TECH_AI_DAILY_LIMIT` within the model's active project quota, allowing headroom for retries and other users of the key. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
+Enabled scheduled runs skip Gemini when no fresh candidate remains or the batch has already been reviewed. Buffer creation requires a validated editorial selection. Previously scheduled posts can still incur Buffer delivery-status lookups. Keep `TECH_AI_DAILY_LIMIT` within the model's active project quota, allowing headroom for retries and other users of the key. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
 
 ## Files
 
