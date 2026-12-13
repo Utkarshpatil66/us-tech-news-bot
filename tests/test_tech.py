@@ -44,13 +44,28 @@ def test_discovery_collapses_same_event_and_prefers_recent_news():
 def test_editorial_requires_importance_evidence_and_short_copy(monkeypatch):
     now = datetime.now(timezone.utc)
     story = tech.candidates([sample_article(now)], [], now)[0]
-    good = {"id": story["cluster_id"], "score": 91, "breaking": True,
+    rumor = tech.candidates([sample_article(now, "https://openai.com/news/rumor")], [], now)[0]
+    missing = tech.candidates([sample_article(now, "https://openai.com/news/missing")], [], now)[0]
+    good = {"id": story["cluster_id"], "interest": 78, "novelty": 80, "significance": 70,
+            "eligible": True, "reason": None, "breaking": False,
             "headline": "OpenAI releases a new reasoning model for scientific workflows",
             "evidence": "releases a new reasoning model"}
-    response = [dict(good, score=42), dict(good, evidence="invented model is available now"),
-                dict(good, headline="Too short"), good, good]
-    monkeypatch.setattr(tech.ai, "_chat", lambda *args, **kwargs: json.dumps(response))
-    assert tech.decisions([story], [], 75) == [(91, True, story, good["headline"])]
+    rejected = dict(good, id=rumor["cluster_id"], eligible=False, reason="unverified",
+                    interest=95, novelty=95, significance=95)
+    response = [good, rejected]
+    send = Mock(return_value=json.dumps(response))
+    monkeypatch.setattr(tech.ai, "_chat", send)
+    evaluations = {}
+    result = tech.decisions([story, rumor, missing], [], 75, evaluations=evaluations, now=now)
+    assert result == [(79, False, story, good["headline"])]
+    assert evaluations[rumor["cluster_id"]] == {"score": 96, "reason": "Unconfirmed or insufficient evidence"}
+    assert evaluations[missing["cluster_id"]]["reason"] == "Missing Gemini evaluation"
+    send.assert_called_once()
+    assert send.call_args.kwargs["single_request"] is True
+    send.return_value = json.dumps([dict(good, evidence="invented model is available now")])
+    evaluations = {}
+    assert tech.decisions([story], [], 60, evaluations=evaluations, now=now) == []
+    assert evaluations[story["cluster_id"]]["reason"] == "Supporting quote absent from source evidence"
 
 
 def test_image_metadata_validation_and_rights(monkeypatch):

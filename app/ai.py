@@ -187,6 +187,8 @@ def _chat_gemini_once(
     model: str,
     temperature: float,
     max_tokens: int,
+    *,
+    attempts: int = 2,
 ) -> str:
     """Single Gemini model attempt with quick retries for transient errors."""
     url = GEMINI_URL.format(model=model)
@@ -197,7 +199,7 @@ def _chat_gemini_once(
         "maxOutputTokens": max_tokens,
     }
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             telemetry.count("gemini_requests")
             resp = requests.post(url, headers=headers, json=body, timeout=30)
@@ -220,10 +222,10 @@ def _chat_gemini_once(
         except requests.RequestException as exc:
             last_exc = exc
             status = getattr(getattr(exc, "response", None), "status_code", None)
-            if status and 500 <= status < 600 and attempt < 1:
+            if status and 500 <= status < 600 and attempt + 1 < attempts:
                 time.sleep(2 * (attempt + 1))
                 continue
-            if attempt < 1:
+            if attempt + 1 < attempts:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise
@@ -241,12 +243,16 @@ def _chat(
     model: str | None = None,
     temperature: float = 0.7,
     max_tokens: int = 1200,
+    *,
+    single_request: bool = False,
 ) -> str:
     provider = getattr(config, "AI_PROVIDER", "openrouter")
     if provider == "gemini":
         if not config.GEMINI_API_KEY:
             raise RuntimeError("GEMINI_API_KEY not set")
         primary = model or config.GEMINI_MODEL
+        if single_request:
+            return _chat_gemini_once(messages, primary, temperature, max_tokens, attempts=1)
         candidates = [primary] + [m for m in config.GEMINI_FALLBACK_MODELS if m != primary]
         live = [m for m in candidates if not _is_rate_limited_today(m)]
         if not live:

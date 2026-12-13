@@ -3,7 +3,7 @@ export {CronGate} from './scheduler.mjs';
 
 const COOKIE = '__Host-newspilot';
 const encoder = new TextEncoder();
-const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered'];
+const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered','invalid_evaluations'];
 const BASE_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
 const clean = (value, max = 200) => typeof value === 'string' ? value.slice(0,max) : '';
 const int = (value,min,max) => Number.isInteger(value) && value >= min && value <= max;
