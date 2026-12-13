@@ -46,19 +46,21 @@ def test_editorial_requires_importance_evidence_and_short_copy(monkeypatch):
     story = tech.candidates([sample_article(now)], [], now)[0]
     rumor = tech.candidates([sample_article(now, "https://openai.com/news/rumor")], [], now)[0]
     missing = tech.candidates([sample_article(now, "https://openai.com/news/missing")], [], now)[0]
-    good = {"id": story["cluster_id"], "interest": 78, "novelty": 80, "significance": 70,
+    good = {"id": story["cluster_id"], "points": {"material": 23, "interest": 20, "novelty": 12, "relevance": 13, "urgency": 7, "credibility": 4},
+            "category": "AI",
             "eligible": True, "reason": None, "breaking": False,
             "headline": "OpenAI releases a new reasoning model for scientific workflows",
             "evidence": "releases a new reasoning model"}
     rejected = dict(good, id=rumor["cluster_id"], eligible=False, reason="unverified",
-                    interest=95, novelty=95, significance=95)
+                    points=tech.SCORE_LIMITS)
     response = [good, rejected]
     send = Mock(return_value=json.dumps(response))
     monkeypatch.setattr(tech.ai, "_chat", send)
     evaluations = {}
     result = tech.decisions([story, rumor, missing], [], 75, evaluations=evaluations, now=now)
     assert result == [(79, False, story, good["headline"])]
-    assert evaluations[rumor["cluster_id"]] == {"score": 96, "reason": "Unconfirmed or insufficient evidence"}
+    assert evaluations[rumor["cluster_id"]]["score"] == 100
+    assert evaluations[rumor["cluster_id"]]["reason"] == "Unconfirmed or insufficient evidence"
     assert evaluations[missing["cluster_id"]]["reason"] == "Missing Gemini evaluation"
     send.assert_called_once()
     assert send.call_args.kwargs["single_request"] is True
@@ -94,6 +96,32 @@ def test_image_metadata_validation_and_rights(monkeypatch):
     rights = {item["canonical_url"]: {"image_url": url, "rights": "permission",
                                      "permission_url": "https://example.com/license", "credit": "Owner"}}
     assert tech_media.approved_media([item], rights)[0]["credit"] == "Owner"
+
+
+def test_material_ranking_breaks_ties_before_breaking_and_blocks_party_apology(monkeypatch):
+    now = datetime.now(timezone.utc)
+    fixtures = [
+        ("OpenAI confirms annual revenue grew after launching enterprise subscriptions", "Technology business",
+         {"material": 24, "interest": 17, "novelty": 10, "relevance": 12, "urgency": 6, "credibility": 5}, False),
+        ("Chip company opens a new research facility in Arizona", "US infrastructure",
+         {"material": 18, "interest": 20, "novelty": 10, "relevance": 12, "urgency": 9, "credibility": 5}, True),
+        ("Brooklyn arts center apologizes for hosting a Palantir holiday party", "Technology business",
+         dict(tech.SCORE_LIMITS), True),
+    ]
+    stories, rows = [], []
+    for index, (title, category, points, breaking) in enumerate(fixtures):
+        item = {**sample_article(now, f"https://example.com/article-{index}"), "title": title, "summary": title}
+        story = tech.candidates([item], [], now)[0]
+        stories.append(story)
+        rows.append(dict(id=story["cluster_id"], eligible=True, reason=None, headline=title,
+                         evidence=title, category=category, points=points, breaking=breaking))
+    monkeypatch.setattr(tech.ai, "_chat", Mock(return_value=json.dumps(rows)))
+    evaluations = {}
+    ranked = tech.decisions(stories, [], 60, evaluations=evaluations, now=now)
+    assert [(score, story["cluster_id"]) for score, _, story, _ in ranked] == [
+        (74, stories[0]["cluster_id"]), (74, stories[1]["cluster_id"])
+    ]
+    assert evaluations[stories[2]["cluster_id"]]["reason"] == "No material development or consequence"
 
 
 def test_editorial_pacing_and_breaking_reservation(monkeypatch):
