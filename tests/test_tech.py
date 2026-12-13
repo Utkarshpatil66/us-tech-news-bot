@@ -87,7 +87,7 @@ def test_image_metadata_validation_and_rights(monkeypatch):
     assert tech_media.download_image(url)[1] == "png"
     assert tech_media.download_image("http://cdn.example/news.png") is None
     item = sample_article(datetime.now(timezone.utc))
-    monkeypatch.setattr(tech_media, "page_images", lambda *_: [(url, "", "metadata")])
+    monkeypatch.setattr(tech_media, "page_images", lambda *_: [(url, "", "metadata", "")])
     standing = tech_media.approved_media([item], {})
     assert standing[0]["rights"] == "Account owner reuse authorization"
     assert standing[0]["permission_url"] == item["canonical_url"]
@@ -238,8 +238,8 @@ def test_story_image_priority(headline, host, authorization, expected, monkeypat
     if authorization.startswith(("asset:", "logo:")):
         policy[authorization]["image_url"] = url
     monkeypatch.setattr(tech_media, "page_images", lambda *_: [
-        ("https://cdn.example/advertisement.jpg", "", "metadata"),
-        (url, headline, "structured"),
+        ("https://cdn.example/advertisement.jpg", "", "metadata", ""),
+        (url, headline, "structured", "Creator"),
     ] if authorization == "page" else [])
     monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
     monkeypatch.setattr(tech_media, "commons_lookup", lambda *_, **kwargs: [])
@@ -260,11 +260,13 @@ def test_page_parser_extracts_multiple_sources_without_inlining_site_art():
       <script type='application/ld+json'>{"@graph":[
       {"@type":"NewsArticle","image":{"url":"/hero.jpg","caption":"iPhone 17 Pro"}},
       {"@type":"Organization","image":"/logo.png"}]}</script>
-      <article><img data-src='/product.jpg' alt='iPhone 17 Pro'></article>
+      <article><figure><img data-src='/product.jpg' alt='iPhone 17 Pro'>
+      <figcaption><strong>Image Credits:</strong> Photo by A</figcaption></figure></article>
     """)
     assert parser.images == [("/og.jpg", "", "metadata"), ("/twitter.jpg", "", "metadata")]
     assert parser.structured == [("/hero.jpg", "iPhone 17 Pro", "structured")]
     assert parser.inline == [("/product.jpg", "iPhone 17 Pro", "inline")]
+    assert parser.credits == {"/product.jpg": "Photo by A"}
 
 
 def test_image_fallback_skips_watermarked_preview_and_preserves_credit(monkeypatch):
@@ -274,7 +276,7 @@ def test_image_fallback_skips_watermarked_preview_and_preserves_credit(monkeypat
     preview = "https://cdn.example/shutterstock-preview.jpg"
     photo = "https://cdn.example/news-photo.webp"
     monkeypatch.setattr(tech_media, "page_images", lambda url, _: [
-        (preview if url == first["link"] else photo, "", "metadata")
+        (preview if url == first["link"] else photo, "", "metadata", "")
     ])
     converted = BytesIO()
     with Image.open(BytesIO(image_bytes())) as sample:

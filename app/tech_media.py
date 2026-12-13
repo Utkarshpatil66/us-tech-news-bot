@@ -212,9 +212,20 @@ class PageImages(HTMLParser):
         self.inline = []
         self.article_depth = 0
         self.json_ld = False
+        self.figure_sources = None
+        self.caption = None
+        self.credits = {}
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "figure":
+            self.figure_sources = []
+        elif tag == "figcaption" and self.figure_sources is not None:
+            self.caption = []
+        elif tag == "img" and self.figure_sources is not None:
+            src = attrs.get("data-src") or attrs.get("src")
+            if src:
+                self.figure_sources.append(urlsplit(src).path)
         if tag in {"article", "main"}:
             self.article_depth += 1
         if tag == "meta" and (attrs.get("property") or attrs.get("name") or "").lower() in {
@@ -233,12 +244,22 @@ class PageImages(HTMLParser):
             self.json_ld = attrs.get("type") == "application/ld+json"
 
     def handle_endtag(self, tag):
+        if tag == "figcaption" and self.caption is not None:
+            credit = re.match(r"\s*(?:image|photo)\s+credits?\s*:\s*(.+)", "".join(self.caption), re.I | re.S)
+            if credit:
+                for path in self.figure_sources or ():
+                    self.credits[path] = " ".join(credit[1].split())[:240]
+            self.caption = None
+        elif tag == "figure":
+            self.figure_sources = None
         if tag == "script":
             self.json_ld = False
         if tag in {"article", "main"}:
             self.article_depth = max(0, self.article_depth - 1)
 
     def handle_data(self, data):
+        if self.caption is not None:
+            self.caption.append(data)
         if self.json_ld:
             try:
                 self.structured.extend((*image, "structured") for image in structured_images(json.loads(data)))
@@ -267,7 +288,7 @@ def page_images(url: str, permissions: dict) -> list:
                     break
             parser = PageImages()
             parser.feed(raw.decode("utf-8", errors="replace"))
-            return [(urljoin(response.url, src), label, kind)
+            return [(urljoin(response.url, src), label, kind, parser.credits.get(urlsplit(src).path, ""))
                     for src, label, kind in parser.images + parser.structured + parser.inline if src]
     except (OSError, ValueError, requests.RequestException):
         return []
@@ -351,16 +372,18 @@ def approved_media(articles: list[dict], permissions: dict, details: dict | None
             continue
         url = rights.get("image_url")
         if url:
-            candidates = [(url, "", "explicit")]
+            candidates = [(url, "", "explicit", "")]
         else:
-            candidates = [(url, "", "rss") for url in item.get("image_urls", [])]
-            candidates += page_images(item.get("link") or source, permissions)
+            candidates = page_images(item.get("link") or source, permissions)
+            credits = {urlsplit(url).path:credit for url, _, _, credit in candidates if credit}
+            candidates += [(url, "", "rss", credits.get(urlsplit(url).path, "")) for url in item.get("image_urls", [])]
         options = []
-        for url, label, method in candidates:
+        for url, label, method, credit in candidates:
             text = urlsplit(url).path + " " + label
             known = models(text)
             expected = set().union(*(models(product) for product in details["products"]))
-            if JUNK.search(normalized(text)) or (expected and known - expected):
+            if (JUNK.search(normalized(text)) or (expected and known - expected)
+                    or re.search(r"\b(?:cc by|attribution required)\b", normalized(credit))):
                 continue
             if re.search(r"\b(?:logo|wordmark|brand mark|sponsor|banner ad)\b", normalized(text)):
                 continue
@@ -369,7 +392,7 @@ def approved_media(articles: list[dict], permissions: dict, details: dict | None
                 continue
             score = 4 if method == "explicit" else 3 if subject_match else 2 if method in {"rss", "structured"} else 1
             options.append(asset_record(url, source, rights, "announcement" if is_official(source) else "article",
-                                        relevance=score, discovery=method))
+                                        relevance=score, discovery=method, credit=credit or rights["credit"]))
         selected = best_image(sorted(options, key=lambda option: -option["relevance"]))
         if selected:
             return selected
@@ -504,7 +527,7 @@ def select_media(story: dict, headline: str, permissions: dict, cache: dict) -> 
                 page = policy["page_url"]
                 candidates = [
                     asset_record(url, source, policy, kind, subject=name, discovery=method)
-                    for url, label, method in page_images(page, {page: policy})
+                    for url, label, method, _ in page_images(page, {page: policy})
                     if names(urlsplit(url).path + " " + label, name)
                     and not JUNK.search(normalized(urlsplit(url).path + " " + label))
                     and (not models(name) or models(urlsplit(url).path + " " + label) == models(name))
