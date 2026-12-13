@@ -66,6 +66,9 @@ def test_editorial_requires_importance_evidence_and_short_copy(monkeypatch):
     evaluations = {}
     assert tech.decisions([story], [], 60, evaluations=evaluations, now=now) == []
     assert evaluations[story["cluster_id"]]["reason"] == "Supporting quote absent from source evidence"
+    send.return_value = json.dumps([dict(good, headline="OpenAI reportedly releases a new reasoning model for scientific workflows")])
+    assert tech.decisions([story], [], 60, evaluations=evaluations, now=now) == []
+    assert "explicitly unconfirmed" in evaluations[story["cluster_id"]]["reason"]
 
 
 def test_image_metadata_validation_and_rights(monkeypatch):

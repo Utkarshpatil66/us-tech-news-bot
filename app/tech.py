@@ -41,6 +41,9 @@ DEVELOPMENT = re.compile(
 )
 LOW_SIGNAL = re.compile(r"^(?:all the drama|the best|can .+\?|how to)\b|\blook-alike contest\b", re.I)
 EDITORIAL_SCHEMA = 2
+UNCONFIRMED_HEADLINE = re.compile(
+    r"\b(?:reportedly|allegedly|unconfirmed|rumou?r\w*)\b|\b(?:may|might|could) have\b", re.I
+)
 EDITORIAL_REJECTIONS = {
     "unverified": "Unconfirmed or insufficient evidence",
     "recycled": "No material new development",
@@ -208,6 +211,9 @@ the supplied title or excerpt). No links, hashtags, emojis or labels.""",
             evaluation["reason"] = "Missing headline for eligible story"
             continue
         headline = normalize(headline)
+        if UNCONFIRMED_HEADLINE.search(headline):
+            evaluation["reason"] = "Headline describes an explicitly unconfirmed development"
+            continue
         if not (8 <= len(headline.split()) <= 18 and len(headline) <= 200
                 and re.fullmatch(r"[\w .,?!:;()‘’'“”\"&+%$–—-]+", headline)):
             evaluation["reason"] = "Headline failed length or character checks"
@@ -282,6 +288,10 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             telemetry.story(story, "rejected", reason=reason, score=verdict.get("score"))
             continue
         score, breaking, headline = decision
+        if UNCONFIRMED_HEADLINE.search(headline):
+            telemetry.count("rejected")
+            telemetry.story(story, "rejected", score=score, reason="Headline describes an explicitly unconfirmed development")
+            continue
         if verdict.get("image_retry_after", "") > now.isoformat():
             telemetry.outcome("No authorized matching image; retry deferred")
             telemetry.story(story, "image_unavailable", reason="No authorized matching image; retry deferred")
