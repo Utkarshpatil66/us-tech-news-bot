@@ -33,7 +33,7 @@ def publication_time(value) -> datetime | None:
     return None
 
 
-def story_problem(title: str, published, now: datetime | None = None) -> str | None:
+def story_problem(title: str, published, now: datetime | None = None, *, max_age_hours: int | None = None) -> str | None:
     if CAPTION_RE.search(title):
         return "photo caption is not a news development"
     date = publication_time(published)
@@ -42,7 +42,7 @@ def story_problem(title: str, published, now: datetime | None = None) -> str | N
     age = ((now or datetime.now(timezone.utc)) - date).total_seconds() / 60
     if age < -5:
         return "publication date is in the future"
-    if age > config.NEWS_MAX_AGE_HOURS * 60:
+    if age > (config.NEWS_MAX_AGE_HOURS if max_age_hours is None else max_age_hours) * 60:
         return "story too old"
     return None
 

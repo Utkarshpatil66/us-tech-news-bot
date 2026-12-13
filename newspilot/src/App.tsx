@@ -62,24 +62,30 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
   const state=schedulerStatus(data);
   const posts=data?.posts||[];
   const today=posts.filter(p=>isDelivered(p)&&utcDay(p.published_at!)===utcDay()).length;
+  const desk=data?.publishing;
+  const execution=data?.runs.find(run=>['cloudflare','schedule'].includes(run.trigger)&&run.outcome);
+  const latestThreshold=data?.runs.find(run=>['cloudflare','schedule'].includes(run.trigger)&&run.editorialThreshold)?.editorialThreshold;
+  const elapsed=desk?.lastPublished ? Math.max(0,Math.floor((Date.now()-Date.parse(desk.lastPublished))/60000)) : undefined;
   const decided=posts.filter(p=>['published','failed','needs_review'].includes(p.status));
   const daily=data?.days?.[utcDay()];
   const metrics:Metric[]=[
-    {label:'Published today',value:data?today:undefined,icon:Zap,note:'Delivered to X · UTC',color:'violet'},
+    {label:'Published today',value:data?(desk?.today??today):undefined,icon:Zap,note:desk?'Daily target '+desk.target+' · Delivered to X':'Delivered to X · UTC',color:'violet'},
+    {label:'Hours since delivery',value:elapsed==null?undefined:Math.round(elapsed/6)/10,icon:Clock3,note:'Since last confirmed X post',color:'blue'},
+    {label:'Editorial threshold',value:latestThreshold,icon:Newspaper,note:'Latest automatic review',color:'mint'},
     {label:'Stories discovered',value:daily?.discovered,icon:Newspaper,note:'Today · tracked stories',color:'mint'},
     {label:'Delivery success',value:decided.length?Math.round(100*decided.filter(isDelivered).length/decided.length):undefined,unit:'%',icon:ShieldCheck,note:'Of recorded delivery outcomes',color:'blue'},
     {label:'Buffer remaining',value:data?.bufferRemaining,icon:Layers3,note:'Latest reported 30-day quota',color:'mint'},
-    {label:'Gemini usage',value:data?.geminiBatchesPacific,icon:Sparkles,note:'Live editorial batches · Pacific day',color:'violet'},
+    {label:'Gemini usage',value:data?.geminiBatchesPacific,icon:Sparkles,note:'Pacific day · cap '+display(data?.settings.aiLimit),color:'violet'},
     {label:'Publishing capacity',value:data?.estimatedCapacity,icon:Gauge,note:'Estimate based on quotas and ceiling',color:'blue'}
   ];
   const activity=[
     ...posts.map(p=>({at:p.published_at||p.scheduled_at||'',label:p.headline,sub:deliveryLabel(p),show:()=>open(postSheet(p)),icon:Zap})),
     ...(data?.runs||[]).map(r=>({at:r.started,label:triggerLabel(r.trigger)+' execution',sub:statusLabel(r.status),show:()=>open(runSheet(r)),icon:Activity})),
-    ...(data?.stories||[]).filter(s=>['image_unavailable','failed','duplicate'].includes(s.status)).map(s=>({at:s.firstSeen,label:s.title,sub:statusLabel(s.status),show:()=>open(storySheet(s)),icon:Newspaper}))
+    ...(data?.stories||[]).filter(s=>['image_unavailable','failed','duplicate','rejected','deferred'].includes(s.status)).map(s=>({at:s.firstSeen,label:s.title,sub:statusLabel(s.status),show:()=>open(storySheet(s)),icon:Newspaper}))
   ].sort((a,b)=>b.at.localeCompare(a.at)).slice(0,5);
   return <div className="home">
     <section className="system glass"><div className="system-top"><span><Radio size={14}/> {data?.settings.scheduler==='cloudflare'?'Cloudflare automation':'Automation'}</span><Flag tone={state.tone}>{state.label}</Flag></div>
-      <div className="signal"><Ring tone={state.tone}/><div className="signal-text"><span>System health</span><strong>{state.label}</strong><small>{state.detail}</small></div></div>
+      <div className="signal"><Ring tone={state.tone}/><div className="signal-text"><span>System health</span><strong>{state.label}</strong><small>{state.detail}</small>{execution?.outcome&&<small>{execution.outcome}</small>}</div></div>
       <div className="system-times"><div><Clock3 size={15}/><span>Last scheduled success<strong>{formatDate(state.lastSuccess)}</strong></span></div><div><ArrowRight size={15}/><span>Next cron window<strong>{formatDate(state.next)}</strong></span></div></div>
     </section>
     <section><div className="section-title"><h2>At a glance</h2><span>Swipe metrics</span></div><Metrics metrics={metrics} open={open}/></section>
@@ -174,7 +180,7 @@ function Analytics({data}:{data?:Dashboard}) {
       <Stat label="Last scheduled success" value={formatDate(schedulerStatus(data).lastSuccess)}/>
     </div></section>
     <section className="glass analytics-card"><div className="card-top"><span><Newspaper size={16}/> Editorial decisions</span></div><div className="stat-lines">
-      {Object.entries({discovered:'Discovered',selected:'Selected',rejected:'Rejected or omitted',duplicates:'Duplicates prevented',image_unavailable:'No suitable image'}).map(([key,label])=><Stat key={key} label={label} value={display(counts(key))}/>)}
+      {Object.entries({discovered:'Discovered',selected:'Selected',rejected:'Rejected or omitted',duplicates:'Duplicates prevented',image_unavailable:'No suitable image',outside_freshness:'Outside freshness window',source_or_caption_filtered:'Source or caption filtered',feed_failures:'Feed failures'}).map(([key,label])=><Stat key={key} label={label} value={display(counts(key))}/>)}
       <Bars values={distribution}/><Bars values={companies}/></div></section>
     <section className="glass analytics-card"><div className="card-top"><span><Gauge size={16}/> API ledger</span></div><div className="stat-lines">
       <Stat label="Buffer GraphQL requests" value={display(counts('buffer_calls'))}/><Stat label="Buffer 30-day remaining · reported" value={display(data?.bufferRemaining)}/>
@@ -211,7 +217,7 @@ function SettingsPanel({data,hasBackend,open,signedOut,signIn,install}:{data?:Da
     </section>
     <section className="glass settings-card"><h2>Publishing preferences</h2><p>Only settings enforced by the workflow can be changed.</p>
       <Control icon={Gauge} label={'Daily ceiling · '+display(data?.settings.dailyLimit)} disabled={!privateData} onClick={()=>open({title:'Daily publishing ceiling',action:'limit',value:data?.settings.dailyLimit??5,description:'Choose between one and five posts per day.'})}/>
-      <Control icon={Sparkles} label={'Importance threshold · '+display(data?.settings.importance)} disabled={!privateData} onClick={()=>open({title:'Editorial importance threshold',action:'importance',value:data?.settings.importance??75,description:'Choose a threshold from 75 to 100.'})}/>
+      <Control icon={Sparkles} label={'Editorial score floor · '+display(data?.settings.importance)} disabled={!privateData} onClick={()=>open({title:'Editorial score floor',action:'importance',value:data?.settings.importance??60,description:'Choose a threshold from 75 to 100.'})}/>
       <Stat label="News categories" value="Set by the RSS registry"/><Stat label="Headline style" value="Editorial workflow"/>
     </section>
     <section className="glass settings-card"><h2>Connected services</h2><Stat label="GitHub Actions" value={data?.workflow||'Unavailable'}/><Stat label="X profile" value={'@'+BRAND.account}/><Stat label="Editorial provider" value="Gemini"/><Stat label="Publishing provider" value="Buffer"/><Stat label="Discovery" value="RSS · Openverse · Commons"/><Stat label="Private telemetry" value={privateData?'Connected':'Locked'}/>
@@ -239,7 +245,7 @@ function BottomSheet({sheet,close,action}:{sheet:Sheet;close:()=>void;action:(na
       {safeUrl(sheet.image)&&<img className="sheet-image" src={safeUrl(sheet.image)} alt="Selected image" referrerPolicy="no-referrer"/>}
       {sheet.details?.map(([k,v])=><div className="stat" key={k}><span>{k}</span>{safeUrl(v)?<a href={safeUrl(v)} target="_blank" rel="noreferrer">Open <ArrowUpRight size={13}/></a>:<strong>{v}</strong>}</div>)}
       {safeUrl(sheet.url)&&<a className="button" href={safeUrl(sheet.url)} target="_blank" rel="noreferrer">Open source <ExternalLink size={14}/></a>}
-      {sheet.value!=null&&<label className="number-field">New value<input type="number" min={sheet.action==='limit'?1:75} max={sheet.action==='limit'?5:100} value={value??''} onChange={e=>setValue(e.target.value===''?undefined:Number(e.target.value))}/></label>}
+      {sheet.value!=null&&<label className="number-field">New value<input type="number" min={sheet.action==='limit'?1:60} max={sheet.action==='limit'?5:100} value={value??''} onChange={e=>setValue(e.target.value===''?undefined:Number(e.target.value))}/></label>}
       {status&&<p role={failed?'alert':'status'} className={failed?'sheet-error':'sheet-success'}>{status}</p>}
       {sheet.action&&<div className="button-row"><button className="button quiet" onClick={close} disabled={busy}>{status&&!failed?'Done':'Cancel'}</button>
       {(!status||failed)&&<button className={'button primary '+(sheet.action==='emergency'?'destructive':'')} disabled={busy||(sheet.value!=null&&value==null)} onClick={async()=>{

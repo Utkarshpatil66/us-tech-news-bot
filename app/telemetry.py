@@ -13,6 +13,23 @@ _counts: dict[str, int] = {}
 _stories: dict[str, dict] = {}
 _buffer_remaining: int | None = None
 _error: str | None = None
+_outcome: str | None = None
+_threshold: int | None = None
+
+
+def outcome(reason: str) -> None:
+    global _outcome
+    _outcome = reason[:120]
+
+
+def default_outcome(reason: str) -> None:
+    if _outcome is None:
+        outcome(reason)
+
+
+def editorial(threshold: int) -> None:
+    global _threshold
+    _threshold = threshold
 
 
 def count(key: str, amount: int = 1) -> None:
@@ -71,6 +88,10 @@ def finish(code: int) -> None:
             payload["run"]["bufferRemaining"] = _buffer_remaining
         if _error:
             payload["run"]["error"] = _error
+        if _outcome:
+            payload["run"]["outcome"] = _outcome
+        if _threshold is not None:
+            payload["run"]["editorialThreshold"] = _threshold
         Path(_path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except (OSError, TypeError, ValueError):
         log.warning("NewsPilot snapshot could not be written")

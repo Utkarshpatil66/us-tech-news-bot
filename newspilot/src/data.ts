@@ -1,13 +1,13 @@
 import branding from '../branding.json' with {type:'json'};
 export const BRAND = branding;
-export type Run = { id: string; trigger: string; status: string; started: string; finished?: string; duration?: number; url?: string; error?: string; counts?: Record<string, number>; bufferRemaining?: number };
+export type Run = { id: string; trigger: string; status: string; started: string; finished?: string; duration?: number; url?: string; error?: string; outcome?: string; editorialThreshold?: number; counts?: Record<string, number>; bufferRemaining?: number };
 export type Story = { id: string; title: string; source: string; url?: string; firstSeen: string; status: string; score?: number; image?: string; reason?: string; company?: string; category?: string };
 export type Post = { headline: string; status: string; scheduled_at?: string; published_at?: string; external_link?: string; article_urls?: string[]; verified_source?: string; image?: { url?: string; article_url?: string; permission_url?: string; credit?: string }; error?: string };
 export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimit?: number; aiLimit?: number; importance?: number; monitoring?: boolean; scheduler?: 'github'|'cloudflare'|'invalid' };
 type Scheduler = { slotAt: string; attemptedAt: string; outcome: string; detail?: string; runUrl?: string;
   probe?: {verified: boolean; at: string; runUrl?: string};
   lastDispatch?: {at: string; kind: string; outcome: string; runUrl?: string} };
-export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number; scheduler?: Scheduler };
+export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number; publishing?:{target:number;today:number;lastPublished?:string}; scheduler?: Scheduler };
 const apiPath = () => new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 

@@ -76,8 +76,8 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           BOT_TIMEZONE: ${{ vars.BOT_TIMEZONE || 'UTC' }}
           TECH_DAILY_LIMIT: ${{ vars.TECH_DAILY_LIMIT || '5' }}
-          TECH_AI_DAILY_LIMIT: ${{ vars.TECH_AI_DAILY_LIMIT || '35' }}
-          TECH_IMPORTANCE_THRESHOLD: ${{ vars.TECH_IMPORTANCE_THRESHOLD || '75' }}
+          TECH_AI_DAILY_LIMIT: ${{ vars.TECH_AI_DAILY_LIMIT || '10' }}
+          TECH_IMPORTANCE_THRESHOLD: ${{ vars.TECH_IMPORTANCE_THRESHOLD || '60' }}
           EVENT_NAME: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
           PUBLISHING_ENABLED: ${{ vars.ENABLE_TECH_PUBLISHING }}

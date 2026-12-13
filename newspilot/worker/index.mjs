@@ -3,7 +3,7 @@ export {CronGate} from './scheduler.mjs';
 
 const COOKIE = '__Host-newspilot';
 const encoder = new TextEncoder();
-const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures'];
+const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered'];
 const BASE_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
 const clean = (value, max = 200) => typeof value === 'string' ? value.slice(0,max) : '';
 const int = (value,min,max) => Number.isInteger(value) && value >= min && value <= max;
@@ -53,8 +53,8 @@ async function gh(env,path,options={}) {
   if(response.status===204||response.status===404)return null;
   return response.json();
 }
-const limits={limit:['TECH_DAILY_LIMIT',1,5],importance:['TECH_IMPORTANCE_THRESHOLD',75,100]};
-const defaults={dailyLimit:5,aiLimit:35,importance:75};
+const limits={limit:['TECH_DAILY_LIMIT',1,5],importance:['TECH_IMPORTANCE_THRESHOLD',60,100]};
+const defaults={dailyLimit:5,aiLimit:10,importance:60};
 async function repoSettings(env) {
   const result=await gh(env,'/actions/variables?per_page=50');
   const vars=Object.fromEntries(result.variables.map(v=>[v.name,v.value]));
@@ -115,6 +115,8 @@ export function addTelemetry(ledger,payload,now=new Date()) {
   history.days[day]=bucket;
   history.runs=[{id:incoming.id,trigger:incoming.trigger,status:incoming.status,started:incoming.started,
     finished:clean(incoming.finished,40),counts,error:clean(incoming.error,80),url:safeUrl(incoming.url),
+    outcome:clean(incoming.outcome,120),
+    ...(int(incoming.editorialThreshold,60,100)?{editorialThreshold:incoming.editorialThreshold}:{}),
     ...(int(incoming.bufferRemaining,0,1000000)?{bufferRemaining:incoming.bufferRemaining}:{})},
     ...history.runs.filter(r=>r.started.slice(0,10)>=cutoff)].slice(0,80);
   const stories=(Array.isArray(payload.stories)?payload.stories:[]).slice(0,12).map(s=>({
@@ -172,11 +174,16 @@ async function dashboard(env) {
   });
   const bufferRemaining=ledger?.runs.find(r=>r.bufferRemaining!=null)?.bufferRemaining;
   const capacity=publishingCapacity(settings,desk.posts||[],desk.ai_usage||{},bufferRemaining);
+  const now=new Date();
+  const delivered=(desk.posts||[]).filter(p=>p.status==='published'&&Number.isFinite(Date.parse(p.published_at)));
+  const lastPublished=delivered.map(p=>p.published_at).sort().at(-1);
+  const publishing={target:Math.min(5,settings.dailyLimit),lastPublished,
+    today:delivered.filter(p=>dayAt(new Date(p.published_at),settings.timezone)===dayAt(now,settings.timezone)).length};
   return {private:true,updated:new Date().toISOString(),workflow:work.state,settings,
     runs:rows,posts:posts.map(cleanPost),stories,
     days:Object.fromEntries(Object.entries(ledger?.days||{}).map(([day,{_ids,...counts}])=>[day,counts])),
     bufferRemaining, geminiBatchesPacific:capacity.batches, estimatedCapacity:capacity.estimate,
-    scheduler,
+    scheduler,publishing,
     audit:audits.keys.map(item=>item.metadata).filter(Boolean)};
 }
 export default {

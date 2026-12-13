@@ -32,7 +32,8 @@ test('auth requires the owner key and issues a protected cookie',async()=>{
 test('only permitted control inputs are accepted',()=>{
   assert.equal(validControl({action:'limit',value:5}),true);
   assert.equal(validControl({action:'limit',value:'5'}),false);
-  assert.equal(validControl({action:'importance',value:74}),false);
+  assert.equal(validControl({action:'importance',value:59}),false);
+  assert.equal(validControl({action:'importance',value:60}),true);
   assert.equal(validControl({action:'importance',value:80}),true);
   assert.equal(validControl({action:'run',url:'https://example.com'}),false);
 });

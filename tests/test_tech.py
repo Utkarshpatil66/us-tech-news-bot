@@ -75,6 +75,33 @@ def test_image_metadata_validation_and_rights(monkeypatch):
     assert tech_media.approved_media([item], rights)[0]["credit"] == "Owner"
 
 
+def test_editorial_pacing_and_breaking_reservation(monkeypatch):
+    monkeypatch.setattr(tech.config, "BOT_TIMEZONE", timezone.utc)
+    now = datetime(2026, 12, 13, 14, tzinfo=timezone.utc)
+    for hours, score in [(1, 85), (2, 75), (4, 65), (6, 60)]:
+        published = {"day": "2026-12-13", "status": "published",
+                     "published_at": (now - timedelta(hours=hours)).isoformat()}
+        assert tech.editorial_threshold([published], now, 60, 5) == score
+    assert tech.editorial_threshold([published] * 4, now, 60, 5) == 90
+    assert tech.editorial_threshold([published] * 4, now.replace(hour=20), 60, 5) == 60
+
+
+def test_cached_editorial_verdict_reused_at_lower_threshold_and_batch_cap(monkeypatch):
+    now = datetime(2026, 12, 13, 14, tzinfo=timezone.utc)
+    story = tech.candidates([sample_article(now - timedelta(hours=18))], [], now, max_age=24)[0]
+    new = tech.candidates([sample_article(now, "https://openai.com/news/new-story")], [], now)[0]
+    day = "2026-12-13"
+    desk = {"ai_usage": {day: 9}}
+    decision = (67, False, story, story["representative_title"])
+    editor = Mock(return_value=[decision])
+    monkeypatch.setattr(tech, "decisions", editor)
+    save = Mock()
+    assert tech.review([story], [], desk, now, day, 10, 75, publish=True, save=save) == []
+    assert tech.review([new, story], [], desk, now, day, 10, 65, publish=True, save=save) == [decision]
+    assert desk["ai_usage"] == {day: 10}
+    editor.assert_called_once()
+
+
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}
@@ -108,7 +135,7 @@ def test_durable_reservation_precedes_api_and_survives_failure(tmp_path, monkeyp
                        "BUFFER_ACCESS_TOKEN": "fake", "BUFFER_CHANNEL_ID": "fake"}.items():
         monkeypatch.setattr(tech.config, key, value)
     monkeypatch.setattr(tech, "collect_articles", Mock(return_value=([item], {"succeeded": 1, "failed": 0})))
-    monkeypatch.setattr(tech, "decisions", lambda stories, *_: [(95, True, stories[0], item["title"])])
+    monkeypatch.setattr(tech, "decisions", lambda stories, *_, **kwargs: [(95, True, stories[0], item["title"])])
     monkeypatch.setattr(tech, "select_media", lambda *_: ({"url": "https://example.com/news.png"}, b"png", "png"))
     (tmp_path / "tech_image_permissions.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(tech.config, "DATA_DIR", tmp_path)

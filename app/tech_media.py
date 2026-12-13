@@ -205,6 +205,11 @@ class PageImages(HTMLParser):
         elif tag == "img" and self.article_depth:
             source = attrs.get("data-src") or attrs.get("src")
             self.inline.append((source, attrs.get("alt") or "", "inline"))
+            srcset = attrs.get("data-srcset") or attrs.get("srcset") or ""
+            for candidate in srcset.split(",")[-3:]:
+                parts = candidate.split()
+                if parts:
+                    self.inline.append((parts[0], attrs.get("alt") or "", "inline"))
         elif tag == "script":
             self.json_ld = attrs.get("type") == "application/ld+json"
 
