@@ -87,7 +87,10 @@ def test_image_metadata_validation_and_rights(monkeypatch):
     assert tech_media.download_image(url)[1] == "png"
     assert tech_media.download_image("http://cdn.example/news.png") is None
     item = sample_article(datetime.now(timezone.utc))
-    assert tech_media.approved_media([item], {}) is None
+    monkeypatch.setattr(tech_media, "page_images", lambda *_: [(url, "", "metadata")])
+    standing = tech_media.approved_media([item], {})
+    assert standing[0]["rights"] == "Account owner reuse authorization"
+    assert standing[0]["permission_url"] == item["canonical_url"]
     rights = {item["canonical_url"]: {"image_url": url, "rights": "permission",
                                      "permission_url": "https://example.com/license", "credit": "Owner"}}
     assert tech_media.approved_media([item], rights)[0]["credit"] == "Owner"
@@ -207,14 +210,15 @@ def test_media_reuses_exact_product_lookup_and_skips_without_a_match(monkeypatch
     title = "Apple introduces iPhone 19 for customers in the United States"
     story = {"articles": [{**sample_article(datetime.now(timezone.utc)), "title": title}]}
     asset = {"url": "https://upload.wikimedia.org/example.jpg", "rights": "CC0", "kind": "commons"}
-    lookup = Mock(return_value=[asset])
+    lookup = Mock(side_effect=lambda name, **kwargs: [] if kwargs else [asset])
+    monkeypatch.setattr(tech_media, "page_images", lambda *_: [])
     monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [])
     monkeypatch.setattr(tech_media, "commons_lookup", lookup)
     monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
     cache = {}
     for _ in range(2):
         assert tech_media.select_media(story, title, {}, cache)[0]["rights"] == "CC0"
-    lookup.assert_called_once_with("iPhone 19")
+    assert sum(call.args == ("iPhone 19",) for call in lookup.call_args_list) == 1
     assert tech_media.select_media(story, title.replace("introduces", "recalls"), {}, cache) is None
 
 
@@ -236,8 +240,9 @@ def test_story_image_priority(headline, host, authorization, expected, monkeypat
     monkeypatch.setattr(tech_media, "page_images", lambda *_: [
         ("https://cdn.example/advertisement.jpg", "", "metadata"),
         (url, headline, "structured"),
-    ])
+    ] if authorization == "page" else [])
     monkeypatch.setattr(tech_media, "download_image", lambda *_: (image_bytes(), "png"))
+    monkeypatch.setattr(tech_media, "commons_lookup", lambda *_, **kwargs: [])
     monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [
         {"url": url, "kind": "openverse", **rights},
     ])
@@ -262,14 +267,41 @@ def test_page_parser_extracts_multiple_sources_without_inlining_site_art():
     assert parser.inline == [("/product.jpg", "iPhone 17 Pro", "inline")]
 
 
+def test_image_fallback_skips_watermarked_preview_and_preserves_credit(monkeypatch):
+    now = datetime.now(timezone.utc)
+    first = sample_article(now, "https://publisher.example/story")
+    second = sample_article(now, "https://other.example/story")
+    preview = "https://cdn.example/shutterstock-preview.jpg"
+    photo = "https://cdn.example/news-photo.webp"
+    monkeypatch.setattr(tech_media, "page_images", lambda url, _: [
+        (preview if url == first["link"] else photo, "", "metadata")
+    ])
+    converted = BytesIO()
+    with Image.open(BytesIO(image_bytes())) as sample:
+        sample.save(converted, "WEBP")
+    fetch = Mock(return_value=(converted.getvalue(), "webp"))
+    monkeypatch.setattr(tech_media, "download_image", fetch)
+    monkeypatch.setattr(tech_media, "image_metadata", lambda _: {"credit":"Photo by A", "copyright":"", "caption":""})
+    asset, content, extension = tech_media.approved_media([first, second], {})
+    assert asset["url"] == photo and asset["credit"] == "Photo by A"
+    assert extension == "jpg" and tech_media.validate_image(content) == "jpg"
+    fetch.assert_called_once_with(photo, None)
+    fetch.reset_mock()
+    assert tech_media.approved_media([second], {second["link"]: {
+        "rights":"CC BY", "permission_url":second["link"], "credit":"Photo by A", "public_credit_required":True
+    }}) is None
+    fetch.assert_not_called()
+
+
 def test_does_not_substitute_competitor_logo_or_previous_trim(monkeypatch):
     headline = "OpenAI unveils GPT-6.3 Astra to keep pace with Anthropic"
     story = {"articles": [{**sample_article(datetime.now(timezone.utc)), "title": headline}]}
     permissions = {"logo:Anthropic": {"image_url": "https://cdn.example/logo.png", "credit": "",
                                      "rights": "Test", "permission_url": "https://example.com/terms"}}
+    monkeypatch.setattr(tech_media, "page_images", lambda *_: [])
     monkeypatch.setattr(tech_media, "download_image", Mock(return_value=(image_bytes(), "png")))
     monkeypatch.setattr(tech_media, "openverse_lookup", lambda *_: [])
-    monkeypatch.setattr(tech_media, "commons_lookup", lambda *_: [])
+    monkeypatch.setattr(tech_media, "commons_lookup", lambda *_, **kwargs: [])
     assert tech_media.select_media(story, headline, permissions, {}) is None
     tech_media.download_image.assert_not_called()
     assert tech_media.models("Tesla Model 3 Standard") != tech_media.models("Tesla Model 3 Standard Range Plus")

@@ -7,7 +7,7 @@ import re
 from time import monotonic
 from urllib.parse import unquote, urljoin, urlsplit
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageOps, ImageStat, IptcImagePlugin
 import requests
 
 from app import article
@@ -15,6 +15,7 @@ from app.normalize import strip_html
 from app.tech_feeds import OFFICIAL
 
 USER_AGENT = "us-tech-news-bot/1.0 (https://github.com/Utkarshpatil66/us-tech-news-bot)"
+IMAGE_PIPELINE_VERSION = 2
 PRODUCT = re.compile(
     r"\b(?:GPT[- ]\d+(?:\.\d+)?(?: (?:Astra|Flash|Luna|Sol|Terra))?"
     r"|Claude (?:Opus|Sonnet|Haiku) \d+(?:\.\d+)?|Gemini \d+(?:\.\d+)?(?: (?:Pro|Flash(?:[- ]Lite)?))?"
@@ -46,7 +47,8 @@ RELATED_BRANDS = {
 }
 JUNK = re.compile(
     r"\b(?:favicon|avatar|placeholder|spacer|pixel|stock photo|stock image|watermark|advertisement|"
-    r"AI generated|concept art|fan art|mockup|comparison|collage)\b", re.I,
+    r"AI generated|concept art|fan art|mockup|comparison|collage|shutterstock|istock|"
+    r"alamy|stock watermark|news card|headline card|social card|default share)\b", re.I,
 )
 EVENT = re.compile(r"\b(launch\w*|introduc\w*|unveil\w*|releas\w*|announc\w*|testif\w*|recall\w*)\b", re.I)
 RIGHTS_KEYS = ("rights", "permission_url", "credit")
@@ -85,7 +87,7 @@ def subjects(story: dict, headline: str) -> dict:
 
 
 def image_quality(content: bytes) -> tuple[str, int, int, float] | None:
-    formats = {"JPEG": "jpg", "PNG": "png"}
+    formats = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
     try:
         with Image.open(BytesIO(content)) as image:
             extension = formats.get(image.format)
@@ -110,7 +112,20 @@ def image_quality(content: bytes) -> tuple[str, int, int, float] | None:
 
 def validate_image(content: bytes) -> str | None:
     quality = image_quality(content)
-    return quality[0] if quality else None
+    return quality[0] if quality and quality[0] != "webp" else None
+
+
+def image_metadata(content: bytes) -> dict:
+    with Image.open(BytesIO(content)) as image:
+        iptc = IptcImagePlugin.getiptcinfo(image) or {}
+        def value(key, field):
+            text = iptc.get(key) or image.info.get(field) or ""
+            if isinstance(text, bytes):
+                text = text.decode("utf-8", "replace")
+            return text.strip()[:240] if isinstance(text, str) else ""
+        return {"credit": value((2, 110), "Author") or value((2, 80), "Artist"),
+                "copyright": value((2, 116), "Copyright"),
+                "caption": value((2, 120), "Description")}
 
 
 def public_https(url: str) -> bool:
@@ -125,7 +140,7 @@ def download_image(url: str, image_host: str | None = None) -> tuple[bytes, str]
         deadline = monotonic() + 10
         with article._get_public_url(url, timeout=5, headers={"User-Agent": USER_AGENT}, stream=True) as response:
             response.raise_for_status()
-            formats = {"image/jpeg": "jpg", "image/png": "png"}
+            formats = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
             mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
             if mime not in formats or not public_https(response.url):
                 return None
@@ -136,9 +151,9 @@ def download_image(url: str, image_host: str | None = None) -> tuple[bytes, str]
                 content.extend(chunk)
                 if len(content) > 5_000_000 or monotonic() > deadline:
                     return None
-            extension = validate_image(content)
-            if extension == formats[mime]:
-                return bytes(content), extension
+            quality = image_quality(content)
+            if quality and quality[0] == formats[mime]:
+                return bytes(content), quality[0]
     except (OSError, ValueError, requests.RequestException):
         return None
     return None
@@ -160,6 +175,10 @@ def reusable_rights(policy: dict) -> bool:
     return (all(key in policy for key in RIGHTS_KEYS)
             and bool(policy.get("rights")) and public_https(policy["permission_url"])
             and not policy.get("public_credit_required"))
+
+
+def standing_rights(source: str) -> dict:
+    return {"rights": "Account owner reuse authorization", "permission_url": source, "credit": ""}
 
 
 def structured_images(node) -> list[tuple[str, str]]:
@@ -228,12 +247,17 @@ class PageImages(HTMLParser):
 
 
 def page_images(url: str, permissions: dict) -> list:
-    if not article._allowed_by_robots(url, USER_AGENT.split("/")[0]):
+    if not public_https(url) or not article._allowed_by_robots(url, USER_AGENT.split("/")[0]):
         return []
     try:
         with article._get_public_url(url, timeout=5, headers={"User-Agent": USER_AGENT}, stream=True) as response:
             response.raise_for_status()
-            if not image_rights(response.url, permissions) or "html" not in response.headers.get("Content-Type", ""):
+            if (not public_https(response.url) or urlsplit(response.url).hostname == "news.google.com"
+                    or "html" not in response.headers.get("Content-Type", "")):
+                return []
+            if urlsplit(response.url).netloc != urlsplit(url).netloc and not article._allowed_by_robots(
+                response.url, USER_AGENT.split("/")[0]
+            ):
                 return []
             deadline = monotonic() + 8
             raw = bytearray()
@@ -268,6 +292,16 @@ def best_image(options: list[dict]) -> tuple[dict, bytes, str] | None:
         if not quality:
             continue
         _, width, height, contrast = quality
+        try:
+            metadata = image_metadata(content)
+        except (OSError, ValueError, TypeError, SyntaxError):
+            continue
+        description = normalized(metadata["caption"] + " " + metadata["copyright"])
+        if JUNK.search(description) or re.search(
+            r"\b(?:generated with ai|watermarked|preview only|attribution required|cc by|creativecommons org licenses by)\b",
+            description
+        ):
+            continue
         logo = asset["kind"] == "logo"
         if contrast < 6 or width < (700 if logo else 800) or height < (200 if logo else 450):
             continue
@@ -276,8 +310,20 @@ def best_image(options: list[dict]) -> tuple[dict, bytes, str] | None:
         score = (asset.get("relevance", 0), width >= 1200 and height >= 675,
                  1 <= width / height <= 2.2, width * height)
         if best_score is None or score > best_score:
+            if extension == "webp":
+                try:
+                    with Image.open(BytesIO(content)) as image:
+                        output = BytesIO()
+                        ImageOps.exif_transpose(image).convert("RGB").save(output, "JPEG", quality=91)
+                        content, extension = output.getvalue(), "jpg"
+                except (OSError, ValueError):
+                    continue
+                if len(content) > 5_000_000:
+                    continue
             best_score = score
-            best = ({**asset, "width": width, "height": height}, content, extension)
+            best = ({**asset, "width": width, "height": height,
+                     "credit": metadata["credit"] or asset.get("credit", ""),
+                     **({"copyright": metadata["copyright"]} if metadata["copyright"] else {})}, content, extension)
     return best
 
 
@@ -295,18 +341,20 @@ def is_official(url: str) -> bool:
 def approved_media(articles: list[dict], permissions: dict, details: dict | None = None) -> tuple[dict, bytes, str] | None:
     details = details or {"products": [], "people": [], "companies": []}
     exact = details["products"] or details["people"] or details["companies"]
-    eligible = [item for item in articles if image_rights(item["canonical_url"], permissions)]
-    for item in sorted(eligible, key=lambda entry: not is_official(entry["canonical_url"]))[:5]:
+    eligible = {item["canonical_url"]:item for item in articles if public_https(item["canonical_url"])}
+    for item in sorted(eligible.values(), key=lambda entry: (
+        urlsplit(entry["canonical_url"]).hostname == "news.google.com", not is_official(entry["canonical_url"])
+    ))[:5]:
         source = item["canonical_url"]
-        rights = image_rights(source, permissions)
-        if not rights or not reusable_rights(rights):
+        rights = image_rights(source, permissions) or standing_rights(source)
+        if not reusable_rights(rights):
             continue
         url = rights.get("image_url")
         if url:
             candidates = [(url, "", "explicit")]
         else:
-            candidates = page_images(item["link"], permissions)
-            candidates += [(url, "", "rss") for url in item.get("image_urls", [])]
+            candidates = [(url, "", "rss") for url in item.get("image_urls", [])]
+            candidates += page_images(item.get("link") or source, permissions)
         options = []
         for url, label, method in candidates:
             text = urlsplit(url).path + " " + label
@@ -319,7 +367,7 @@ def approved_media(articles: list[dict], permissions: dict, details: dict | None
             subject_match = any(names(text, name) for name in exact) or bool(expected & known)
             if method == "inline" and not subject_match:
                 continue
-            score = 3 if method == "explicit" else 2 if subject_match else 1
+            score = 4 if method == "explicit" else 3 if subject_match else 2 if method in {"rss", "structured"} else 1
             options.append(asset_record(url, source, rights, "announcement" if is_official(source) else "article",
                                         relevance=score, discovery=method))
         selected = best_image(sorted(options, key=lambda option: -option["relevance"]))
@@ -328,14 +376,15 @@ def approved_media(articles: list[dict], permissions: dict, details: dict | None
     return None
 
 
-def commons_lookup(subject: str, *, file: str | None = None, allow_trademark: bool = False) -> list[dict]:
+def commons_lookup(subject: str, *, file: str | None = None, allow_trademark: bool = False,
+                   logo_search: bool = False) -> list[dict]:
     params = {"action": "query", "format": "json", "formatversion": 2,
               "prop": "imageinfo", "iiprop": "url|extmetadata|size", "iiurlwidth": 1280}
     if file:
         params.update(titles="File:" + file, redirects=1)
     else:
-        params.update(generator="search", gsrnamespace=6, gsrlimit=6,
-                      gsrsearch=f'intitle:"{subject}" filetype:bitmap')
+        query = f'intitle:"{subject}" intitle:logo' if logo_search else f'intitle:"{subject}" filetype:bitmap'
+        params.update(generator="search", gsrnamespace=6, gsrlimit=6, gsrsearch=query)
     try:
         response = requests.get("https://commons.wikimedia.org/w/api.php", params=params,
                                 headers={"User-Agent": USER_AGENT}, timeout=(3, 7))
@@ -345,7 +394,8 @@ def commons_lookup(subject: str, *, file: str | None = None, allow_trademark: bo
         for page in sorted(pages, key=lambda entry: entry.get("index", 99)):
             title = page.get("title", "").replace("_", " ")
             if not file and (not names(title, subject) or JUNK.search(normalized(title))
-                             or re.search(r"\b(?:logo|render|diagram|prototype|screenshot)\b", normalized(title))
+                             or (logo_search and not names(title, "logo"))
+                             or (not logo_search and re.search(r"\b(?:logo|render|diagram|prototype|screenshot)\b", normalized(title)))
                              or (subject in PEOPLE and not re.search(r"\b(?:portrait|headshot)\b", normalized(title)))
                              or (models(subject) and models(title) != models(subject))):
                 continue
@@ -368,7 +418,7 @@ def commons_lookup(subject: str, *, file: str | None = None, allow_trademark: bo
                 if (url and urlsplit(url).hostname in {"upload.wikimedia.org", "thumb.wikimedia.org"}
                         and not urlsplit(url).path.lower().endswith(".svg")):
                     assets.append({"url": url, "permission_url": source, "rights": license_name,
-                                   "credit": strip_html(value("Artist")), "kind": "logo" if file else "commons",
+                                   "credit": strip_html(value("Artist")), "kind": "logo" if file or logo_search else "commons",
                                    "subject": subject, "image_host": urlsplit(url).hostname})
         return assets
     except (requests.RequestException, ValueError, TypeError, AttributeError):
@@ -470,20 +520,30 @@ def select_media(story: dict, headline: str, permissions: dict, cache: dict) -> 
             selected = best_image(candidates)
             if selected:
                 return selected
-    if len(exact) != 1:
-        return None
-    subject = exact[0]
-    if models(subject) and not product_launch:
-        return None
-    if models(subject) and subject.lower().startswith(("falcon", "starship", "artemis")) and mission_event:
-        # An archival launch photo can be mistaken for the named mission.
-        return None
-    category = "portrait" if details["people"] else "product photo"
-    for provider, lookup in (("openverse", lambda: openverse_lookup(subject, category)),
-                             ("commons", lambda: commons_lookup(subject))):
-        records = cached_assets(cache, f"{provider}:{normalized(subject)}", lookup)
-        selected = best_image([{**item, "article_url": source, "usage": f"illustrative {category}"}
-                               for item in records])
+    # Avoid archival product imagery when it could be mistaken for the event.
+    if len(exact) == 1:
+        subject = exact[0]
+        archival_mission = mission_event and subject.lower().startswith(("falcon", "starship", "artemis"))
+        if not models(subject) or (product_launch and not archival_mission):
+            category = "portrait" if details["people"] else "product photo"
+            for provider, lookup in (("openverse", lambda: openverse_lookup(subject, category)),
+                                     ("commons", lambda: commons_lookup(subject))):
+                records = cached_assets(cache, f"{provider}:{normalized(subject)}", lookup)
+                selected = best_image([{**item, "article_url": source, "usage": f"illustrative {category}"}
+                                       for item in records])
+                if selected:
+                    return selected
+    for name in brands + related:
+        if permissions.get("logo:" + name, {}).get("public_credit_required"):
+            continue
+        file = LOGO_FILES[name]
+        records = cached_assets(cache, f"logo:{file}",
+                                lambda: commons_lookup(name, file=file, allow_trademark=True))
+        selected = best_image([{**record, "article_url": source} for record in records])
+        if not selected:
+            records = cached_assets(cache, f"logo-search:{name}",
+                                    lambda: commons_lookup(name, logo_search=True, allow_trademark=True))
+            selected = best_image([{**record, "article_url": source} for record in records])
         if selected:
             return selected
     return None

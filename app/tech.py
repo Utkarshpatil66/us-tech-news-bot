@@ -22,7 +22,7 @@ from app.news import collect_articles
 from app.normalize import normalize_title, title_hash
 from app.scheduler import format_due_at
 from app.tech_feeds import FEEDS
-from app.tech_media import is_official, models, select_media, subjects, validate_image
+from app.tech_media import IMAGE_PIPELINE_VERSION, is_official, models, select_media, subjects, validate_image
 from app.validate import assert_no_links_or_sources
 
 log = get_logger(__name__)
@@ -292,7 +292,7 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             telemetry.count("rejected")
             telemetry.story(story, "rejected", score=score, reason="Headline describes an explicitly unconfirmed development")
             continue
-        if verdict.get("image_retry_after", "") > now.isoformat():
+        if verdict.get("image_pipeline") == IMAGE_PIPELINE_VERSION and verdict.get("image_retry_after", "") > now.isoformat():
             telemetry.outcome("No authorized matching image; retry deferred")
             telemetry.story(story, "image_unavailable", reason="No authorized matching image; retry deferred")
             continue
@@ -445,7 +445,8 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         media = select_media(media_story, headline, permissions, cache)
         if media is None:
             if publish and not launch:
-                desk["editorial_cache"][editorial_key(story)]["image_retry_after"] = (now + timedelta(hours=2)).isoformat()
+                verdict = desk["editorial_cache"][editorial_key(story)]
+                verdict.update(image_pipeline=IMAGE_PIPELINE_VERSION, image_retry_after=(now + timedelta(hours=2)).isoformat())
                 checkpoint(store, push)
             telemetry.outcome("No authorized matching image for a selected story")
             telemetry.count("image_unavailable")
