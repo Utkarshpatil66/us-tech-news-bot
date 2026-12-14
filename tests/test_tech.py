@@ -316,13 +316,19 @@ def test_dec14_azure_history_uses_reported_mitigation_time():
     )
 
 
-def test_breaking_threshold_keeps_materiality_and_freshness():
+def test_breaking_threshold_keeps_materiality_and_freshness(monkeypatch):
     now = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
     item = {**sample_article(now, "https://azure.status.microsoft/history/#azure"),
             "title":"Mitigated - Azure Storage outage affected multiple regions",
             "summary":"Storage resources were unavailable across multiple regions."}
     [story] = tech.candidates([item], [], now)
     assert tech.story_threshold(story, 85) == 70 < 82
+    reply = dict(id=story["cluster_id"], eligible=True, reason=None, category="Technology",
+                 points={**tech.SCORE_LIMITS, "material":25, "interest":19, "urgency":3},
+                 breaking=True, headline="Microsoft mitigates Azure Storage outage affecting multiple regions",
+                 evidence="Storage resources were unavailable across multiple regions")
+    monkeypatch.setattr(tech.ai, "_chat", Mock(return_value=json.dumps([reply])))
+    assert tech.decisions([story], [], 85, now=now)[0][0] == 82
     minor = dict(item, title="Mitigated - Azure Storage outage affected one region",
                  summary="One customer reported unavailable storage resources.")
     assert tech.story_threshold(tech.candidates([minor], [], now)[0], 85) == 85
