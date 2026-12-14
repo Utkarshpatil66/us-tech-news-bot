@@ -413,8 +413,7 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
         snapshot = snapshots[sid]
         stable = title_hash(json.dumps([EDITORIAL_SCHEMA, snapshot], sort_keys=True))
         if story.get("incident_key"):
-            stable = title_hash(json.dumps([EDITORIAL_SCHEMA, story["incident_key"], story["incident_resolved"],
-                                            story.get("breaking_priority", False)]))
+            stable = title_hash(json.dumps([EDITORIAL_SCHEMA, story["incident_key"], story["incident_resolved"]]))
         legacy = editorial_key(story)
         key = stable if stable in cache else legacy if legacy in cache else next(
             (key for key, row in reversed(cache.items())

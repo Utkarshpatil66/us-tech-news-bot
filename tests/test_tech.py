@@ -300,6 +300,17 @@ def test_resolved_azure_cannot_publish_ongoing_copy(monkeypatch):
     assert evals[story["cluster_id"]]["reason"] == "Headline describes a resolved incident as ongoing"
 
 
+def test_dec14_azure_history_uses_reported_mitigation_time():
+    html = b"""<button class="incident-history-header">
+      <div class="incident-history-title">Mitigated - Azure Storage experiencing issues across multiple regions</div>
+      <div>Tracking ID: YG6T-SK8</div></button>
+      <h4>What happened</h4><p>Between 17:20 UTC on 13 December and 04:30 UTC on 14 December 2026,
+      Azure Storage resources were unavailable across multiple regions.</p>"""
+    [row] = tech.breaking_news.azure_history_entries(html)
+    assert row["id"] == "YG6T-SK8"
+    assert row["published"] == "2026-12-14T04:30:00+00:00"
+
+
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}
