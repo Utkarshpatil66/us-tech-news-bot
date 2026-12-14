@@ -90,7 +90,7 @@ jobs:
           if [[ "$MODE" == verify-buffer ]]; then
             python -m app.tech --verify-buffer
           elif [[ "$MODE" == verify-live && "$PUBLISHING_ENABLED" == false ]]; then
-            python -m app.tech --verify-live
+            python -m app.tech --verify-live --persist-git
           elif [[ "$MODE" == verify-dedup ]]; then
             python -m app.tech --verify-dedup
           elif [[ "$MODE" == controlled-launch ]]; then
@@ -116,7 +116,7 @@ jobs:
               python -m app.tech --monitor-only
             fi
           else
-            python -m app.tech
+            python -m app.tech --persist-git
           fi
       - name: Send private NewsPilot telemetry
         if: always()

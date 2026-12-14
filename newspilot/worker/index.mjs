@@ -3,7 +3,7 @@ export {CronGate} from './scheduler.mjs';
 
 const COOKIE = '__Host-newspilot';
 const encoder = new TextEncoder();
-const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered','invalid_evaluations','thin_rss','article_evidence_added','article_evidence_unavailable','eligibility_rejected','evidence_rejected','score_sum','score_count'];
+const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered','invalid_evaluations','thin_rss','article_evidence_added','article_evidence_unavailable','eligibility_rejected','evidence_rejected','score_sum','score_count','unique_candidates','cached_decisions','cache_only_runs','newly_evaluated','newly_eligible'];
 const BASE_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
 const clean = (value, max = 200) => typeof value === 'string' ? value.slice(0,max) : '';
 const int = (value,min,max) => Number.isInteger(value) && value >= min && value <= max;
@@ -141,6 +141,18 @@ function dayAt(now,timezone) {
   const parts=new Intl.DateTimeFormat('en',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:timezone}).formatToParts(now);
   return ['year','month','day'].map(type=>parts.find(part=>part.type===type)?.value).join('-');
 }
+export function editorialQuota(now, used, limit, limitedDay) {
+  const zone='America/Los_Angeles', today=dayAt(now,zone);
+  let left=Math.floor(+now/60000), right=left+27*60;
+  while(right-left>1) {
+    const middle=Math.floor((left+right)/2);
+    if(dayAt(new Date(middle*60000),zone)===today)left=middle;
+    else right=middle;
+  }
+  const providerLimited=limitedDay===today;
+  return {used,limit,remaining:providerLimited?0:Math.max(0,limit-used),
+    nextReset:new Date(right*60000).toISOString(),providerLimited};
+}
 export function publishingCapacity(settings,posts,aiUsage,bufferRemaining,now=new Date()) {
   const pacific=dayAt(now,'America/Los_Angeles');
   const batches=aiUsage[pacific]||0;
@@ -185,6 +197,7 @@ async function dashboard(env) {
     runs:rows,posts:posts.map(cleanPost),stories,
     days:Object.fromEntries(Object.entries(ledger?.days||{}).map(([day,{_ids,...counts}])=>[day,counts])),
     bufferRemaining, geminiBatchesPacific:capacity.batches, estimatedCapacity:capacity.estimate,
+    editorialQuota:editorialQuota(now,capacity.batches,settings.aiLimit,desk.gemini_limited_day),
     scheduler,publishing,
     audit:audits.keys.map(item=>item.metadata).filter(Boolean)};
 }

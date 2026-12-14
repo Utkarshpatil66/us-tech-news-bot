@@ -7,7 +7,7 @@ export type Settings = { enabled: boolean | null; emergency?: boolean; dailyLimi
 type Scheduler = { slotAt: string; attemptedAt: string; outcome: string; detail?: string; runUrl?: string;
   probe?: {verified: boolean; at: string; runUrl?: string};
   lastDispatch?: {at: string; kind: string; outcome: string; runUrl?: string} };
-export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; estimatedCapacity?:number; publishing?:{target:number;today:number;lastPublished?:string}; scheduler?: Scheduler };
+export type Dashboard = { updated: string; workflow: string; runs: Run[]; stories: Story[]; posts: Post[]; settings: Settings; private?: boolean; partial?: boolean; days?: Record<string, Record<string, number>>; audit?: {action:string; at:string; outcome:string}[]; bufferRemaining?: number; geminiBatchesPacific?:number; editorialQuota?:{used:number;limit:number;remaining:number;nextReset:string;providerLimited:boolean}; estimatedCapacity?:number; publishing?:{target:number;today:number;lastPublished?:string}; scheduler?: Scheduler };
 const apiPath = () => new URL('./api/', location.href).pathname;
 const STORAGE_KEY = 'newspilot-public-cache-2';
 

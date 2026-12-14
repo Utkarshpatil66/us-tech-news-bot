@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{addTelemetry,publishingCapacity,validControl} from './index.mjs';
+import worker,{addTelemetry,editorialQuota,publishingCapacity,validControl} from './index.mjs';
 
 const store=new Map();
 const env={
@@ -44,6 +44,15 @@ test('capacity respects daily reservations, Pacific usage, and reported free Buf
   assert.deepEqual(publishingCapacity(settings,posts,{'2026-12-11':8},6,now),{batches:8,estimate:1});
   assert.equal(publishingCapacity(settings,posts,{},undefined,now).estimate,undefined);
   assert.equal(publishingCapacity(settings,[{...posts[0],controlled_launch:true}],{},1000,now).estimate,0);
+});
+test('editorial quota resets at Pacific midnight and respects provider throttling',()=>{
+  const winter=new Date('2026-12-14T05:00:00Z');
+  const summer=new Date('2026-07-14T05:00:00Z');
+  assert.deepEqual(editorialQuota(winter,8,10,'2026-12-13'),{
+    used:8,limit:10,remaining:0,nextReset:'2026-12-14T08:00:00.000Z',providerLimited:true
+  });
+  assert.equal(editorialQuota(summer,8,10).nextReset,'2026-07-14T07:00:00.000Z');
+  assert.equal(editorialQuota(summer,8,10).remaining,2);
 });
 test('telemetry is authenticated, bounded and idempotent',async()=>{
   const started=new Date().toISOString();

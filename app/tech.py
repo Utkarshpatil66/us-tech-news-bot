@@ -44,6 +44,7 @@ DEVELOPMENT = re.compile(
 )
 LOW_SIGNAL = re.compile(r"^(?:all the drama|the best|can .+\?|how to)\b|\blook-alike contest\b", re.I)
 SPECULATIVE_TITLE = re.compile(r"\b(?:reportedly|rumou?r\w*|(?:may|might|could) (?:launch|release|buy|acquire|pause|have))\b", re.I)
+OBVIOUS_SPAM = re.compile(r"^(?:sponsored(?: content)?|paid (?:post|promotion)|advertisement)\s*[:|–—-]", re.I)
 EDITORIAL_SCHEMA = 4
 EDITORIAL_CATEGORIES = (
     "AI", "Technology business", "US government", "US defence",
@@ -87,7 +88,8 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
     telemetry.count("outside_freshness", len(articles) - len(dated))
     eligible = [
         item for item in dated
-        if not story_problem(item["title"], item["published_at"], now, max_age_hours=max_age)
+        if not OBVIOUS_SPAM.search(item["title"])
+        and not story_problem(item["title"], item["published_at"], now, max_age_hours=max_age)
         and (item["tier"] < 3 or item["source"].casefold() in TRUSTED_PUBLISHERS)
     ]
     telemetry.count("source_or_caption_filtered", len(dated) - len(eligible))
@@ -147,6 +149,30 @@ def editorial_evidence(story: dict) -> list[dict]:
 def editorial_key(story: dict) -> str:
     payload = [EDITORIAL_SCHEMA, editorial_evidence(story)]
     return title_hash(json.dumps(payload, sort_keys=True, ensure_ascii=False))
+
+
+def evidence_snapshot(story: dict) -> list[dict]:
+    rows = []
+    for item in sorted(story["articles"], key=lambda item: (item["tier"], item["canonical_url"]))[:4]:
+        title = normalize_title(item["title"])
+        summary = normalize_title(item["summary"])[:450]
+        text = item["title"] + " " + item["summary"]
+        rows.append({"url":item["canonical_url"], "title":title, "summary":summary,
+                     "numbers":sorted(set(re.findall(r"\b\d[\d,.]*\d\b|\b\d\b", text)))})
+    return rows
+
+
+def same_evidence(current: list[dict], previous: list[dict]) -> bool:
+    def matches(new, old):
+        if new["title"] != old["title"] or new["numbers"] != old["numbers"]:
+            return False
+        if new["summary"] == old["summary"]:
+            return True
+        a, b = set(new["summary"].split()), set(old["summary"].split())
+        # Require the same headline, facts and polarity even if copy formatting changed.
+        negation = {"not", "no", "never", "denied", "denies", "rejected", "canceled", "cancelled"}
+        return bool(a | b) and a & negation == b & negation and len(a & b) / len(a | b) >= .92
+    return bool(previous) and all(any(matches(row, old) for old in previous) for row in current)
 
 
 def enrich_editorial_evidence(stories: list[dict]) -> dict:
@@ -335,16 +361,50 @@ def editorial_threshold(posts: list[dict], now: datetime, floor: int, daily_limi
 def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, ai_day: str,
            ai_limit: int, threshold: int, *, publish: bool, save) -> list[tuple]:
     cache = desk.setdefault("editorial_cache", {})
-    expires = (now - timedelta(hours=24)).isoformat()
-    desk["editorial_cache"] = cache = {key: row for key, row in cache.items() if row["reviewed"] >= expires}
-    keys = {story["cluster_id"]: editorial_key(story) for story in stories}
+    expires = now - timedelta(days=7)
+    desk["editorial_cache"] = cache = {
+        key: row for key, row in sorted(cache.items(), key=lambda item: item[1]["reviewed"])[-160:]
+        if (stamp := publication_time(row["reviewed"])) and stamp >= expires
+    }
+    snapshots = {story["cluster_id"]: evidence_snapshot(story) for story in stories}
+    keys = {}
+    migrated = False
+    for story in stories:
+        sid = story["cluster_id"]
+        snapshot = snapshots[sid]
+        stable = title_hash(json.dumps([EDITORIAL_SCHEMA, snapshot], sort_keys=True))
+        legacy = editorial_key(story)
+        key = stable if stable in cache else legacy if legacy in cache else next(
+            (key for key, row in reversed(cache.items())
+             if row.get("schema") == EDITORIAL_SCHEMA and same_evidence(snapshot, row.get("snapshot", []))),
+            stable,
+        )
+        if key == legacy and key in cache and "snapshot" not in cache[key]:
+            cache[key].update(schema=EDITORIAL_SCHEMA, snapshot=snapshot)
+            migrated = True
+        keys[sid] = story["editorial_cache_key"] = key
     unseen = [story for story in stories if keys[story["cluster_id"]] not in cache]
+    telemetry.count("unique_candidates", len(stories))
+    telemetry.count("cached_decisions", len(stories) - len(unseen))
+    if stories and not unseen:
+        telemetry.count("cache_only_runs")
     previous = publication_time(desk.get("last_editorial_at"))
     usage = desk["ai_usage"].get(ai_day, 0)
     pacific = now.astimezone(ZoneInfo("America/Los_Angeles"))
     unlocked = 1 + (pacific.hour * 60 + pacific.minute) * ai_limit // 1440
-    can_review = usage < unlocked and (not previous or now - previous >= timedelta(days=1) / ai_limit)
-    if unseen and (can_review or not publish):
+    blocked = desk.get("gemini_limited_day") == ai_day
+    urgent = any(
+        story["latest_activity"] >= now - timedelta(hours=2) and (
+            any(item["tier"] == 1 and DEVELOPMENT.search(item["title"]) for item in story["articles"])
+            or story["source_count"] >= 2 and DEVELOPMENT.search(story["representative_title"])
+        ) for story in unseen
+    )
+    reserved = ai_limit > 1 and usage == ai_limit - 1 and pacific.hour < 22 and not urgent
+    can_review = (usage < unlocked and not blocked and not reserved
+                  and (not previous or now - previous >= timedelta(days=1) / ai_limit))
+    if migrated and publish and not (unseen and can_review):
+        save()
+    if unseen and can_review:
         if publish:
             desk["ai_usage"] = {ai_day: usage + 1}
             desk["last_editorial_at"] = now.isoformat()
@@ -356,6 +416,12 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             reviewed = {story["cluster_id"]: (score, breaking, headline)
                         for score, breaking, story, headline in decisions(
                             unseen, history, 0, evaluations=evaluations, now=now, evidence=evidence)}
+        except ai.GeminiRateLimited:
+            if publish:
+                desk["gemini_limited_day"] = ai_day
+                save()
+            telemetry.outcome("Gemini rate limit reached; waiting for Pacific reset")
+            raise
         except Exception:
             telemetry.outcome("Gemini editorial request failed")
             raise
@@ -365,15 +431,24 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             if "score" in evaluation:
                 telemetry.count("score_sum", evaluation["score"])
                 telemetry.count("score_count")
-            cache[keys[sid]] = {"reviewed": now.isoformat(), "decision": reviewed.get(sid),
-                                **evaluation}
+            decision = reviewed.get(sid)
+            telemetry.count("newly_evaluated")
+            telemetry.count("newly_eligible", int(decision is not None and decision[0] >= threshold))
+            cache[keys[sid]] = {"reviewed": now.isoformat(), "decision": decision,
+                                "schema":EDITORIAL_SCHEMA, "snapshot":snapshots[sid], **evaluation}
         if publish:
             save()
     selected = []
     for story in stories:
         verdict = cache.get(keys[story["cluster_id"]])
         if verdict is None:
-            reason = "Gemini daily batch cap reached" if usage >= ai_limit else "Awaiting next Gemini batch window"
+            reason = "Awaiting next Gemini batch window"
+            if blocked:
+                reason = "Gemini rate limit reached; waiting for Pacific reset"
+            elif usage >= ai_limit:
+                reason = "Gemini daily batch cap reached"
+            elif reserved:
+                reason = "Final Gemini batch reserved for a major new development"
             telemetry.outcome(reason)
             telemetry.story(story, "deferred", reason=reason)
             continue
@@ -513,7 +588,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             raise RuntimeError("Source-verified launch story is no longer fresh or is a duplicate")
     else:
         selected = review(stories, history, desk, now, ai_day, ai_limit, threshold,
-                          publish=publish, save=lambda: checkpoint(store, push))
+                          publish=push, save=lambda: checkpoint(store, push))
         log.info("event=editorial_complete provider=%s model=%s eligible=%d", config.AI_PROVIDER, config.GEMINI_MODEL, len(selected))
     cache = desk.setdefault("reusable_media", {})
     for score, breaking, story, headline in selected:
@@ -543,7 +618,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         media = select_media(media_story, headline, permissions, cache)
         if media is None:
             if publish and not launch:
-                verdict = desk["editorial_cache"][editorial_key(story)]
+                verdict = desk["editorial_cache"][story["editorial_cache_key"]]
                 verdict.update(image_pipeline=IMAGE_PIPELINE_VERSION, image_retry_after=(now + timedelta(hours=2)).isoformat())
                 checkpoint(store, push)
             telemetry.outcome("No authorized matching image for a selected story")
@@ -656,7 +731,7 @@ def verified_draft(store: StateStore) -> bool:
     return False
 
 
-def verify_live() -> bool:
+def verify_live(*, push: bool = False) -> bool:
     """Exercise the live services and state checkpoint without scheduling to X."""
     if not config.BUFFER_CHANNEL_ID:
         raise ValueError("Configure BUFFER_CHANNEL_ID before live verification")
@@ -667,7 +742,7 @@ def verify_live() -> bool:
     sample = None
     editorial_error = False
     try:
-        sample = run()
+        sample = run(push=push)
     except Exception as exc:
         log.error("event=editorial_verification_failed type=%s", type(exc).__name__)
         editorial_error = True
@@ -720,7 +795,7 @@ def main() -> int:
             candidates(articles, [], datetime.now(timezone.utc))
             return 0
         if args.verify_live:
-            return 0 if verify_live() else 1
+            return 0 if verify_live(push=args.persist_git) else 1
         if args.verify_dedup:
             store = StateStore()
             store.load()

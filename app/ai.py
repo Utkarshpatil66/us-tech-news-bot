@@ -182,6 +182,10 @@ def _gemini_messages(messages: list[dict]) -> dict:
     return body
 
 
+class GeminiRateLimited(RuntimeError):
+    pass
+
+
 def _chat_gemini_once(
     messages: list[dict],
     model: str,
@@ -206,7 +210,7 @@ def _chat_gemini_once(
             if resp.status_code == 429:
                 mark_rate_limited(model)
                 log.warning("Gemini %s rate-limited (429), rotating", model)
-                raise RuntimeError(f"Rate-limited 429 for {model}")
+                raise GeminiRateLimited(f"Rate-limited 429 for {model}")
             if resp.status_code == 404:
                 raise RuntimeError(f"Model {model} not available (404)")
             resp.raise_for_status()

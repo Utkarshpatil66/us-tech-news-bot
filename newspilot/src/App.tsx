@@ -68,6 +68,8 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
   const elapsed=desk?.lastPublished ? Math.max(0,Math.floor((Date.now()-Date.parse(desk.lastPublished))/60000)) : undefined;
   const decided=posts.filter(p=>['published','failed','needs_review'].includes(p.status));
   const daily=data?.days?.[utcDay()];
+  const quota=data?.editorialQuota;
+  const candidateRun=data?.runs.find(r=>r.counts?.unique_candidates!=null);
   const metrics:Metric[]=[
     {label:'Published today',value:data?(desk?.today??today):undefined,icon:Zap,note:desk?'Daily target '+desk.target+' · Delivered to X':'Delivered to X · UTC',color:'violet'},
     {label:'Hours since delivery',value:elapsed==null?undefined:Math.round(elapsed/6)/10,icon:Clock3,note:'Since last confirmed X post',color:'blue'},
@@ -79,7 +81,12 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
     {label:'Image failures',value:daily?.image_unavailable,icon:Newspaper,note:'Today · no authorized match',color:'blue'},
     {label:'Delivery success',value:decided.length?Math.round(100*decided.filter(isDelivered).length/decided.length):undefined,unit:'%',icon:ShieldCheck,note:'Of recorded delivery outcomes',color:'blue'},
     {label:'Buffer remaining',value:data?.bufferRemaining,icon:Layers3,note:'Latest reported 30-day quota',color:'mint'},
-    {label:'Gemini usage',value:data?.geminiBatchesPacific,icon:Sparkles,note:'Pacific day · cap '+display(data?.settings.aiLimit),color:'violet'},
+    {label:'Gemini batches used',value:quota?.used??data?.geminiBatchesPacific,icon:Sparkles,note:'Of '+display(quota?.limit??data?.settings.aiLimit)+' · Pacific day',color:'violet'},
+    {label:'Editorial batches remaining',value:quota?.remaining,icon:Sparkles,note:quota?'Resets '+formatDate(quota.nextReset):'Pacific midnight',color:'violet'},
+    {label:'Unique candidates',value:candidateRun?.counts?.unique_candidates,icon:Newspaper,note:'Latest shortlist',color:'mint'},
+    {label:'Cached decisions',value:daily?.cached_decisions,icon:Newspaper,note:'Today · reused verdicts',color:'mint'},
+    {label:'Newly evaluated',value:daily?.newly_evaluated,icon:Newspaper,note:'Today · sent to Gemini',color:'blue'},
+    {label:'Editorial acceptance',value:daily?.newly_evaluated?Math.round(100*(daily.newly_eligible??0)/daily.newly_evaluated):undefined,unit:'%',icon:Gauge,note:'Today · new evaluations',color:'blue'},
     {label:'Publishing capacity',value:data?.estimatedCapacity,icon:Gauge,note:'Estimate based on quotas and ceiling',color:'blue'}
   ];
   const activity=[

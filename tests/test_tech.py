@@ -157,7 +157,9 @@ def test_cached_editorial_verdict_reused_at_lower_threshold_and_batch_cap(monkey
     now = datetime(2026, 12, 14, 6, tzinfo=timezone.utc)
     monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
     story = tech.candidates([sample_article(now - timedelta(hours=18))], [], now, max_age=24)[0]
-    new = tech.candidates([sample_article(now, "https://openai.com/news/new-story")], [], now)[0]
+    item = sample_article(now, "https://openai.com/news/new-story")
+    item["title"] = "NVIDIA opens a new semiconductor research facility in Arizona"
+    new = tech.candidates([item], [], now)[0]
     day = "2026-12-13"
     desk = {"ai_usage": {day: 9}}
     decision = (67, False, story, story["representative_title"])
@@ -167,6 +169,48 @@ def test_cached_editorial_verdict_reused_at_lower_threshold_and_batch_cap(monkey
     assert tech.review([story], [], desk, now, day, 10, 75, publish=True, save=save) == []
     assert tech.review([new, story], [], desk, now, day, 10, 65, publish=True, save=save) == [decision]
     assert desk["ai_usage"] == {day: 10}
+    editor.assert_called_once()
+
+
+def test_cache_survives_runs_and_rechecks_material_update(monkeypatch):
+    now = datetime(2026, 12, 14, 18, tzinfo=timezone.utc)
+    day = "2026-12-14"
+    first = sample_article(now)
+    second = {**sample_article(now, "https://example.com/other"),
+              "title":"NASA launches a new instrument to monitor space weather"}
+    stories = tech.candidates([first, second], [], now)
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
+    editor = Mock(side_effect=lambda batch, *_args, **_kwargs:
+                  [(80, False, story, story["representative_title"]) for story in batch[:1]])
+    monkeypatch.setattr(tech, "decisions", editor)
+    desk = {"ai_usage": {}}
+    tech.review(stories, [], desk, now, day, 10, 60, publish=True, save=lambda: None)
+    assert len(editor.call_args.args[0]) == 2
+    desk = json.loads(json.dumps(desk))
+    cache = desk["editorial_cache"][stories[0]["editorial_cache_key"]]
+    later = now + timedelta(hours=3)
+    cache.update(image_pipeline=tech.IMAGE_PIPELINE_VERSION, image_retry_after=(later+timedelta(hours=1)).isoformat())
+    duplicate = dict(first, published_at=later)
+    current = tech.candidates([duplicate, second], [], later, max_age=24)
+    tech.review(current, [], desk, later, day, 10, 60, publish=True, save=lambda: None)
+    assert editor.call_count == 1
+    updated = dict(first, published_at=later, summary=first["summary"] + " Now supports 40 additional workflows.")
+    tech.review(tech.candidates([updated, second], [], later), [], desk, later, day, 10, 60,
+                publish=True, save=lambda: None)
+    assert editor.call_count == 2 and len(editor.call_args.args[0]) == 1
+
+
+def test_provider_rate_limit_persists_without_another_call(monkeypatch):
+    now = datetime(2026, 12, 14, 18, tzinfo=timezone.utc)
+    story = tech.candidates([sample_article(now)], [], now)[0]
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
+    editor = Mock(side_effect=tech.ai.GeminiRateLimited("429"))
+    monkeypatch.setattr(tech, "decisions", editor)
+    desk = {"ai_usage": {}}
+    with pytest.raises(tech.ai.GeminiRateLimited):
+        tech.review([story], [], desk, now, "2026-12-14", 10, 60, publish=True, save=lambda: None)
+    tech.review([story], [], desk, now+timedelta(hours=4), "2026-12-14", 10, 60,
+                publish=True, save=lambda: None)
     editor.assert_called_once()
 
 
