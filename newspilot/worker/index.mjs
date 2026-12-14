@@ -3,7 +3,7 @@ export {CronGate} from './scheduler.mjs';
 
 const COOKIE = '__Host-newspilot';
 const encoder = new TextEncoder();
-const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered','invalid_evaluations'];
+const stats = ['discovered','selected','rejected','duplicates','image_unavailable','buffer_calls','image_uploads','gemini_batches','gemini_requests','feed_failures','outside_freshness','source_or_caption_filtered','invalid_evaluations','thin_rss','article_evidence_added','article_evidence_unavailable','eligibility_rejected','evidence_rejected','score_sum','score_count'];
 const BASE_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
 const clean = (value, max = 200) => typeof value === 'string' ? value.slice(0,max) : '';
 const int = (value,min,max) => Number.isInteger(value) && value >= min && value <= max;
@@ -116,6 +116,8 @@ export function addTelemetry(ledger,payload,now=new Date()) {
   history.runs=[{id:incoming.id,trigger:incoming.trigger,status:incoming.status,started:incoming.started,
     finished:clean(incoming.finished,40),counts,error:clean(incoming.error,80),url:safeUrl(incoming.url),
     outcome:clean(incoming.outcome,120),
+    feeds:Object.fromEntries(Object.entries(incoming.feeds||{}).slice(0,48)
+      .filter(([name,values])=>name.length<=80&&Array.isArray(values)&&values.length===2&&values.every(value=>int(value,0,10000)))),
     ...(int(incoming.editorialThreshold,60,100)?{editorialThreshold:incoming.editorialThreshold}:{}),
     ...(int(incoming.bufferRemaining,0,1000000)?{bufferRemaining:incoming.bufferRemaining}:{})},
     ...history.runs.filter(r=>r.started.slice(0,10)>=cutoff)].slice(0,80);

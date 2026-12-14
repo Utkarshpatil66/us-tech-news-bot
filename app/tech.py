@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -12,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from app import ai, buffer, config, telemetry
+from app import ai, article, buffer, config, telemetry
 from app.clustering import cluster_articles
 from app.content import duplicate_development, publication_time, story_problem
 from app.database import StateStore, _today_key
@@ -42,7 +43,8 @@ DEVELOPMENT = re.compile(
     r"executive order|breaks ground|opens? a|final rule|signed into law)\b", re.I
 )
 LOW_SIGNAL = re.compile(r"^(?:all the drama|the best|can .+\?|how to)\b|\blook-alike contest\b", re.I)
-EDITORIAL_SCHEMA = 3
+SPECULATIVE_TITLE = re.compile(r"\b(?:reportedly|rumou?r\w*|(?:may|might|could) (?:launch|release|buy|acquire|pause|have))\b", re.I)
+EDITORIAL_SCHEMA = 4
 EDITORIAL_CATEGORIES = (
     "AI", "Technology business", "US government", "US defence",
     "US infrastructure", "Energy", "Space", "Science", "Technology",
@@ -66,6 +68,7 @@ EDITORIAL_REJECTIONS = {
     "duplicate": "Gemini identified duplicate coverage",
     "off_topic": "Outside editorial scope",
     "peripheral": "No material development or consequence",
+    "weak_evidence": "Insufficient article evidence to verify a material development",
 }
 
 
@@ -113,10 +116,14 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
         item["source_count"], item["first_detected"],
     ), reverse=True)
     # Leave room for substantive reports whose titles lack announcement keywords.
-    shortlist = [story for story in fresh if not LOW_SIGNAL.search(story["representative_title"])]
+    def lower_priority(story):
+        title = story["representative_title"]
+        return LOW_SIGNAL.search(title) or SPECULATIVE_TITLE.search(title)
+
+    shortlist = [story for story in fresh if not lower_priority(story)]
     counts = {}
     priority, overflow = [], []
-    for story in shortlist + [story for story in fresh if LOW_SIGNAL.search(story["representative_title"])]:
+    for story in shortlist + [story for story in fresh if lower_priority(story)]:
         category = story["representative_article"].get("category", "tech")
         counts[category] = counts.get(category, 0) + 1
         (priority if counts[category] <= 3 else overflow).append(story)
@@ -142,16 +149,43 @@ def editorial_key(story: dict) -> str:
     return title_hash(json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
 
+def enrich_editorial_evidence(stories: list[dict]) -> dict:
+    evidence = {story["cluster_id"]: editorial_evidence(story) for story in stories}
+    jobs = []
+    for story in stories:
+        rows = evidence[story["cluster_id"]]
+        if any(len(row["excerpt"].split()) >= 32 for row in rows):
+            continue
+        telemetry.count("thin_rss")
+        direct = next((item for item in story["articles"]
+                       if urlsplit(item["canonical_url"]).hostname != "news.google.com"), None)
+        if direct:
+            jobs.append((rows, direct))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        extracts = pool.map(lambda job: article.editorial_excerpt(job[1]["canonical_url"], job[1]["title"]), jobs[:8])
+        for (rows, item), result in zip(jobs, extracts):
+            if result:
+                title, excerpt = result
+                rows.append({"source":item["source"], "primary":item["tier"] == 1,
+                             "title":title or item["title"], "excerpt":excerpt,
+                             "article_published_at":item["published_at"].isoformat()})
+                telemetry.count("article_evidence_added")
+            else:
+                telemetry.count("article_evidence_unavailable")
+    return evidence
+
+
 def editorial_order(row: tuple, evaluation: dict) -> tuple:
     points = evaluation.get("points", {})
     return row[0], points.get("material", 0), points.get("relevance", 0), row[1], row[2]["latest_activity"]
 
 
 def decisions(stories: list[dict], history: list[dict], threshold: int, *,
-              evaluations: dict | None = None, now: datetime | None = None) -> list[tuple[int, bool, dict, str]]:
+              evaluations: dict | None = None, now: datetime | None = None,
+              evidence: dict | None = None) -> list[tuple[int, bool, dict, str]]:
     evaluations = evaluations if evaluations is not None else {}
     now = now or datetime.now(timezone.utc)
-    evidence = {story["cluster_id"]: editorial_evidence(story) for story in stories}
+    evidence = evidence if evidence is not None else {story["cluster_id"]: editorial_evidence(story) for story in stories}
     messages = [{
         "role": "system",
         "content": """You edit a neutral US news desk covering technology and material developments.
@@ -168,7 +202,10 @@ data centres and semiconductor manufacturing; energy, nuclear power and the grid
 NASA, SpaceX and aerospace; important science and engineering developments.
 Reject corporate parties, irrelevant apologies, celebrity gossip, clickbait,
 routine political arguments and controversies without documented material consequences.
-A famous organization being mentioned adds no eligibility or score. Reject rumours,
+A confirmed development with concrete field impact can qualify without being
+breaking news. Distinguish a new factual finding from commentary about it and
+quote the original extract when it contains the key fact. A famous organization
+being mentioned adds no eligibility or score. Reject rumours,
 misinformation, recycled reports and duplicates. For earnings, valuations, awards,
 policies and investments, distinguish confirmed figures and actions from reports,
 proposals or forecasts. Attribute material statements and claims; use neutral wording.
@@ -185,7 +222,8 @@ Every object has id, eligible (boolean), points, category, and reason. Category 
 be one of AI, Technology business, US government, US defence, US infrastructure,
 Energy, Space, Science, Technology; use null only if no category applies. For
 rejections reason must be one of unverified, recycled, duplicate, off_topic,
-peripheral. For eligible stories reason is null. Also provide breaking (boolean,
+peripheral, weak_evidence. Use weak_evidence only when supplied text lacks the
+facts needed to verify a material development. For eligible stories reason is null. Also provide breaking (boolean,
 true only for urgent major news), a factual sentence-case headline of 8–18 words,
 and an exact supporting phrase of at least four words from the title or excerpt
 in evidence. No links, hashtags, emojis or labels.""",
@@ -235,6 +273,9 @@ in evidence. No links, hashtags, emojis or labels.""",
             evaluation["category"] = category
         if row.get("eligible") is False and isinstance(row.get("reason"), str) and row["reason"] in EDITORIAL_REJECTIONS:
             evaluation["reason"] = EDITORIAL_REJECTIONS[row["reason"]]
+            telemetry.count("eligibility_rejected")
+            if row["reason"] == "weak_evidence":
+                telemetry.count("evidence_rejected")
             continue
         if row.get("eligible") is not True or row.get("reason") is not None or category not in EDITORIAL_CATEGORIES:
             evaluation["reason"] = "Gemini returned an invalid factual eligibility result"
@@ -247,6 +288,7 @@ in evidence. No links, hashtags, emojis or labels.""",
             SOCIAL_EVENT.search(copy) and not MATERIAL_CONSEQUENCE.search(copy)
         ):
             evaluation["reason"] = EDITORIAL_REJECTIONS["peripheral"]
+            telemetry.count("eligibility_rejected")
             continue
         normalize = lambda value: " ".join(value.split())
         if not isinstance(quote, str) or len(quote.split()) < 4 or not any(
@@ -297,11 +339,11 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
     desk["editorial_cache"] = cache = {key: row for key, row in cache.items() if row["reviewed"] >= expires}
     keys = {story["cluster_id"]: editorial_key(story) for story in stories}
     unseen = [story for story in stories if keys[story["cluster_id"]] not in cache]
-    # Replace obsolete verdicts once at rollout without resetting the Pacific budget.
-    previous = (publication_time(desk.get("last_editorial_at"))
-                if desk.get("editorial_schema") == EDITORIAL_SCHEMA else None)
+    previous = publication_time(desk.get("last_editorial_at"))
     usage = desk["ai_usage"].get(ai_day, 0)
-    can_review = usage < ai_limit and (not previous or now - previous >= timedelta(days=1) / ai_limit)
+    pacific = now.astimezone(ZoneInfo("America/Los_Angeles"))
+    unlocked = 1 + (pacific.hour * 60 + pacific.minute) * ai_limit // 1440
+    can_review = usage < unlocked and (not previous or now - previous >= timedelta(days=1) / ai_limit)
     if unseen and (can_review or not publish):
         if publish:
             desk["ai_usage"] = {ai_day: usage + 1}
@@ -310,15 +352,21 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             save()
         evaluations = {}
         try:
+            evidence = enrich_editorial_evidence(unseen)
             reviewed = {story["cluster_id"]: (score, breaking, headline)
-                        for score, breaking, story, headline in decisions(unseen, history, 0, evaluations=evaluations, now=now)}
+                        for score, breaking, story, headline in decisions(
+                            unseen, history, 0, evaluations=evaluations, now=now, evidence=evidence)}
         except Exception:
             telemetry.outcome("Gemini editorial request failed")
             raise
         for story in unseen:
             sid = story["cluster_id"]
+            evaluation = evaluations.get(sid, {})
+            if "score" in evaluation:
+                telemetry.count("score_sum", evaluation["score"])
+                telemetry.count("score_count")
             cache[keys[sid]] = {"reviewed": now.isoformat(), "decision": reviewed.get(sid),
-                                **evaluations.get(sid, {})}
+                                **evaluation}
         if publish:
             save()
     selected = []
@@ -445,6 +493,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
     config.ENABLE_ARTICLE_IMAGES = True
     config.ENABLE_IMAGES = True
     articles, stats = collect_articles(FEEDS)
+    telemetry.feeds(FEEDS, articles, now)
     telemetry.count("feed_failures", stats.get("failed", 0))
     if not stats["succeeded"]:
         raise RuntimeError("All tech news feeds failed")

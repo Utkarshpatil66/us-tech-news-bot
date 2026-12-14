@@ -1,5 +1,5 @@
 """Bounded, opt-in diagnostics for the private NewsPilot receiver."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -15,6 +15,22 @@ _buffer_remaining: int | None = None
 _error: str | None = None
 _outcome: str | None = None
 _threshold: int | None = None
+_feeds: dict[str, list[int]] = {}
+
+
+def feeds(registry, articles, now) -> None:
+    if not _path:
+        return
+    _feeds.update((feed.name, [0, 0]) for feed in registry)
+    start = now - timedelta(hours=24)
+    end = now + timedelta(minutes=5)
+    for item in articles:
+        entry = _feeds.get(item.get("feed_name"))
+        if entry is not None:
+            entry[0] += 1
+            stamp = item.get("published_at")
+            if stamp and start <= stamp <= end:
+                entry[1] += 1
 
 
 def outcome(reason: str) -> None:
@@ -92,6 +108,8 @@ def finish(code: int) -> None:
             payload["run"]["outcome"] = _outcome
         if _threshold is not None:
             payload["run"]["editorialThreshold"] = _threshold
+        if _feeds:
+            payload["run"]["feeds"] = _feeds
         Path(_path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except (OSError, TypeError, ValueError):
         log.warning("NewsPilot snapshot could not be written")

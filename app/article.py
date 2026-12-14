@@ -7,6 +7,7 @@ import socket
 import time
 import urllib.robotparser
 import urllib.parse
+from html.parser import HTMLParser
 
 import requests
 
@@ -115,6 +116,63 @@ def extract_og_image(html_text: str) -> str | None:
     if url.lower().startswith(("data:", "blob:")) or "pixel" in url.lower() or "spacer" in url.lower():
         return None
     return url
+
+
+class EditorialText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.sections = []
+        self.title = ""
+        self.paragraphs = []
+        self.block = None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"article", "main"}:
+            self.sections.append(tag)
+        if tag == "h1" or (tag == "p" and self.sections):
+            self.block, self.text = tag, []
+
+    def handle_endtag(self, tag):
+        if tag == self.block:
+            content = " ".join("".join(self.text).split())
+            if tag == "h1" and not self.title:
+                self.title = content[:240]
+            elif tag == "p" and len(content) >= 60 and not _BOILER_RE.search(content):
+                self.paragraphs.append(content)
+            self.block = None
+        if self.sections and tag == self.sections[-1]:
+            self.sections.pop()
+
+    def handle_data(self, data):
+        if self.block:
+            self.text.append(data)
+
+
+def editorial_excerpt(url: str, title: str) -> tuple[str, str] | None:
+    """Read a public article and return a bounded, verbatim extract."""
+    if urllib.parse.urlsplit(url).hostname == "news.google.com" or not _allowed_by_robots(url):
+        return None
+    try:
+        with _get_public_url(url, timeout=5, headers={"User-Agent": "x-news-bot/1.0"}, stream=True) as resp:
+            resp.raise_for_status()
+            if ("html" not in resp.headers.get("Content-Type", "").lower()
+                    or urllib.parse.urlsplit(resp.url).hostname != urllib.parse.urlsplit(url).hostname):
+                return None
+            deadline = time.monotonic() + 7
+            raw = bytearray()
+            for chunk in resp.iter_content(65536):
+                raw.extend(chunk)
+                if len(raw) >= 750_000 or time.monotonic() >= deadline:
+                    break
+        parser = EditorialText()
+        parser.feed(raw.decode("utf-8", "replace"))
+        keywords = set(re.findall(r"[a-z]{4,}", title.lower()))
+        ranked = sorted(parser.paragraphs, key=lambda line: len(keywords.intersection(re.findall(r"[a-z]{4,}", line.lower()))), reverse=True)
+        excerpt = " ".join(paragraph for paragraph in ranked[:3])[:900]
+        return (parser.title, excerpt) if excerpt else None
+    except (OSError, ValueError, requests.RequestException):
+        return None
 
 
 def fetch_article_text(url: str, max_chars: int = 2500, want_image: bool = False) -> tuple[str | None, str | None]:

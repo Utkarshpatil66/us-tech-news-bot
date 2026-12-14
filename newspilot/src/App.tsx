@@ -55,7 +55,7 @@ function Metrics({metrics,open}:{metrics:Metric[];open:(s:Sheet)=>void}) {
     </button>)}
   </div><div className="pagination" aria-label="Metric pages">{metrics.map((m,i)=><button key={m.label} type="button" aria-label={m.label} aria-current={selected===i} onClick={()=>ref.current?.children[i]?.scrollIntoView({behavior:'smooth',block:'nearest',inline:'start'})}/>)}</div></>;
 }
-function runSheet(r:Run):Sheet { return {title:statusLabel(r.status), description:r.error, url:safeUrl(r.url),details:[['Trigger',triggerLabel(r.trigger)],['Started',formatDate(r.started)],['Completed',formatDate(r.finished)],['Duration',r.duration==null?'Unavailable':String(r.duration)+'s'],...Object.entries(r.counts||{}).map(([k,v])=>[k.replaceAll('_',' '),String(v)] as [string,string])]}; }
+function runSheet(r:Run):Sheet { return {title:statusLabel(r.status), description:[r.outcome,r.error].filter(Boolean).join(" · "), url:safeUrl(r.url),details:[['Trigger',triggerLabel(r.trigger)],['Started',formatDate(r.started)],['Completed',formatDate(r.finished)],['Duration',r.duration==null?'Unavailable':String(r.duration)+'s'],...Object.entries(r.counts||{}).map(([k,v])=>[k.replaceAll('_',' '),String(v)] as [string,string]),...Object.entries(r.feeds||{}).map(([name,[total,fresh]])=>[name,fresh+" fresh / "+total+" fetched"] as [string,string])]}; }
 function postSheet(p:Post):Sheet {return {title:p.headline,image:imageUrl(p),description:p.error,url:xPermalink(p),details:[['Status',deliveryLabel(p)],['Published',formatDate(p.published_at)],['Credit',p.image?.credit||'Unavailable'],['Image source',safeUrl(p.image?.permission_url)||safeUrl(p.image?.url)||'Unavailable'],['Original story',safeUrl(p.verified_source)||safeUrl(p.image?.article_url)||safeUrl(p.article_urls?.[0])||'Unavailable']]};}
 
 function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
@@ -72,7 +72,11 @@ function Home({data,open}:{data?:Dashboard;open:(s:Sheet)=>void}) {
     {label:'Published today',value:data?(desk?.today??today):undefined,icon:Zap,note:desk?'Daily target '+desk.target+' · Delivered to X':'Delivered to X · UTC',color:'violet'},
     {label:'Hours since delivery',value:elapsed==null?undefined:Math.round(elapsed/6)/10,icon:Clock3,note:'Since last confirmed X post',color:'blue'},
     {label:'Editorial threshold',value:latestThreshold,icon:Newspaper,note:'Latest automatic review',color:'mint'},
-    {label:'Stories discovered',value:daily?.discovered,icon:Newspaper,note:'Today · tracked stories',color:'mint'},
+    {label:'Stories discovered',value:daily?.discovered,icon:Newspaper,note:'Today · cluster observations',color:'mint'},
+    {label:'Editorially accepted',value:daily?.selected,icon:Newspaper,note:'Today · passing decisions',color:'mint'},
+    {label:'Editorially rejected',value:daily?.rejected,icon:Newspaper,note:'Today · candidate decisions',color:'blue'},
+    {label:'Average editorial score',value:daily?.score_count?Math.round(daily.score_sum/daily.score_count):undefined,icon:Gauge,note:'Today · newly scored candidates',color:'blue'},
+    {label:'Image failures',value:daily?.image_unavailable,icon:Newspaper,note:'Today · no authorized match',color:'blue'},
     {label:'Delivery success',value:decided.length?Math.round(100*decided.filter(isDelivered).length/decided.length):undefined,unit:'%',icon:ShieldCheck,note:'Of recorded delivery outcomes',color:'blue'},
     {label:'Buffer remaining',value:data?.bufferRemaining,icon:Layers3,note:'Latest reported 30-day quota',color:'mint'},
     {label:'Gemini usage',value:data?.geminiBatchesPacific,icon:Sparkles,note:'Pacific day · cap '+display(data?.settings.aiLimit),color:'violet'},

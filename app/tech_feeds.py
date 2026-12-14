@@ -30,12 +30,15 @@ PUBLIC_FEEDS = (
     ("Federal Register transportation rules", "https://www.federalregister.gov/api/v1/documents.rss?conditions%5Bagencies%5D%5B%5D=transportation-department&conditions%5Btype%5D%5B%5D=RULE", "US infrastructure"),
     ("NIST News", "https://www.nist.gov/news-events/news/rss.xml", "Science"),
     ("SEC press releases", "https://www.sec.gov/news/pressreleases.rss", "Technology business"),
+    ("US Army", "https://www.army.mil/rss/static/1.xml", "US defence"),
+    ("NSF News", "https://www.nsf.gov/rss/rss_www_news.xml", "Science"),
+    ("NRC news releases", "https://www.nrc.gov/public-involve/rss?feed=news", "Energy"),
 )
 NATIONAL_TOPICS = {
     "Technology business": '("tech company" OR semiconductor OR "AI startup") (earnings OR revenue OR valuation OR acquisition OR funding)',
     "US government": '("executive order" OR "federal investment" OR "became law") (technology OR energy OR infrastructure OR manufacturing)',
-    "US defence": '(Pentagon OR DARPA OR "U.S. military") ("contract award" OR modernization OR aerospace OR "national security")',
-    "US infrastructure": '("United States" OR US) ("semiconductor fab" OR factory OR "data center" OR "rail project" OR "infrastructure investment") (breaks ground OR opens OR investment OR approval)',
+    "US defence": 'Pentagon OR DARPA OR "military modernization"',
+    "US infrastructure": '"semiconductor fab" OR "rail project" OR "infrastructure investment"',
     "Energy": '("nuclear power" OR "electric grid" OR transmission) (investment OR approval OR construction OR "new reactor")',
     "Space": '(NASA OR SpaceX OR aerospace) (launch OR mission OR spacecraft OR satellite)',
     "Science": '("scientific breakthrough" OR "engineering breakthrough" OR "new research") (experiment OR researchers OR demonstration)',

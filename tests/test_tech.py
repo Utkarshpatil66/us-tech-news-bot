@@ -135,8 +135,27 @@ def test_editorial_pacing_and_breaking_reservation(monkeypatch):
     assert tech.editorial_threshold([published] * 4, now.replace(hour=20), 60, 5) == 60
 
 
+def test_thin_rss_gets_original_evidence_before_scoring(monkeypatch):
+    now = datetime.now(timezone.utc)
+    item = sample_article(now)
+    story = tech.candidates([item], [], now)[0]
+    quote = "The model uses experimental data"
+    fetch = Mock(return_value=(item["title"], quote + " to estimate molecular properties."))
+    monkeypatch.setattr(article, "editorial_excerpt", fetch)
+    evidence = tech.enrich_editorial_evidence([story])
+    model = Mock(return_value=json.dumps([dict(
+        id=story["cluster_id"], eligible=True, reason=None, category="AI", points=tech.SCORE_LIMITS,
+        headline=item["title"], evidence=quote, breaking=False
+    )]))
+    monkeypatch.setattr(tech.ai, "_chat", model)
+    assert tech.decisions([story], [], 60, evidence=evidence)[0][0] == 100
+    fetch.assert_called_once_with(item["canonical_url"], item["title"])
+    model.assert_called_once()
+
+
 def test_cached_editorial_verdict_reused_at_lower_threshold_and_batch_cap(monkeypatch):
-    now = datetime(2026, 12, 13, 14, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 14, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
     story = tech.candidates([sample_article(now - timedelta(hours=18))], [], now, max_age=24)[0]
     new = tech.candidates([sample_article(now, "https://openai.com/news/new-story")], [], now)[0]
     day = "2026-12-13"
@@ -177,6 +196,7 @@ def test_ambiguous_create_does_not_retry(monkeypatch):
 
 def test_durable_reservation_precedes_api_and_survives_failure(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
     item = sample_article(now)
     path = tmp_path / "state.json"
     monkeypatch.setattr(tech.config, "STATE_PATH", path)
