@@ -214,6 +214,22 @@ def test_provider_rate_limit_persists_without_another_call(monkeypatch):
     editor.assert_called_once()
 
 
+def test_editorial_http_failure_reports_status_without_response_body(monkeypatch, caplog):
+    now = datetime(2026, 12, 14, 18, tzinfo=timezone.utc)
+    story = tech.candidates([sample_article(now)], [], now)[0]
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
+    response = requests.Response()
+    response.status_code = 503
+    monkeypatch.setattr(tech, "decisions", Mock(side_effect=requests.HTTPError("private payload", response=response)))
+    outcome = Mock()
+    monkeypatch.setattr(tech.telemetry, "outcome", outcome)
+    with pytest.raises(requests.HTTPError):
+        tech.review([story], [], {"ai_usage": {}}, now, "2026-12-14", 10, 60,
+                    publish=True, save=lambda: None)
+    outcome.assert_called_once_with("Gemini editorial request failed (HTTP 503)")
+    assert "status=503" in caplog.text and "private payload" not in caplog.text
+
+
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}

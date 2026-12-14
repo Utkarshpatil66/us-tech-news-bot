@@ -12,6 +12,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+from requests import HTTPError
 
 from app import ai, article, buffer, config, telemetry
 from app.clustering import cluster_articles
@@ -421,6 +422,14 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
                 desk["gemini_limited_day"] = ai_day
                 save()
             telemetry.outcome("Gemini rate limit reached; waiting for Pacific reset")
+            raise
+        except HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status is not None:
+                telemetry.outcome(f"Gemini editorial request failed (HTTP {status})")
+                log.error("event=gemini_http_failure status=%d", status)
+            else:
+                telemetry.outcome("Gemini editorial request failed (HTTP status unavailable)")
             raise
         except Exception:
             telemetry.outcome("Gemini editorial request failed")
