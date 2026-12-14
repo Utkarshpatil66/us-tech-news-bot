@@ -25,9 +25,13 @@ DISRUPTION = re.compile(r"\b(?:outages?|disrupt\w*|unavailable|downtime|service 
 IMPACT = re.compile(
     r"\b(?:multiple (?:azure |cloud )?regions|worldwide|widespread|critical infrastructure|"
     r"flight cancellations?|cancel(?:led|ed) .{0,40}flights|thousands of (?:users|customers)|"
-    r"\d[\d,]{3,} (?:users|customers)|major outage)\b", re.I)
+    r"\d[\d,]{3,} (?:users|customers))\b", re.I)
 CONFIRMED = re.compile(r"\b(?:confirms?|confirmed|acknowledges?|acknowledged|said in (?:a|an|its) (?:statement|status update)|status page (?:said|showed))\b", re.I)
 UNVERIFIED = re.compile(r"\b(?:downdetector|user reports?|reports? from users|rumou?rs?|may be down)\b", re.I)
+META_STATEMENT = re.compile(
+    r"\bMeta(?:'s|’s)?(?:\s+(?:status page|spokesperson))?\s+(?:said|confirms?|confirmed|acknowledged|showed)\b",
+    re.I
+)
 RESOLVED = re.compile(r"\b(?:resolved|mitigated|restored|outage ends|fixed)\b", re.I)
 ONGOING_COPY = re.compile(r"\b(?:ongoing|currently|still down|(?:is|are|remain\w*) (?:down|unavailable|experiencing)|outage (?:hits|disrupts))\b", re.I)
 MAJOR = re.compile(r"\b(?:launch\w*|releas\w*|acquir\w*|award\w*|sign\w*|breach|attack|invest\w*)\b", re.I)
@@ -70,17 +74,35 @@ def incident(article: dict) -> dict | None:
     if not provider:
         return None
     confirmed = bool(official or (CONFIRMED.search(text) and not UNVERIFIED.search(text)))
+    attribution = False
     if provider == "meta" and not official:
-        # Meta's public status page covers business products. It cannot verify
-        # the scope of a consumer outage across Instagram, Facebook and WhatsApp.
-        confirmed = confirmed and bool(re.search(r"\b(?:business platform|business api|ads manager|marketing api)\b", article["title"], re.I))
+        # Accept a credible report of a first-party statement for its stated scope.
+        # Crowd counts and broader product lists never establish first-party impact.
+        claims = [line for line in re.split(r"(?<=[.!?])\s+", article.get("summary", ""))
+                  if META_STATEMENT.search(line) and DISRUPTION.search(line) and not UNVERIFIED.search(line)]
+        claim = next(iter(claims), "")
+        if not claim:
+            confirmed = False
+        else:
+            product = re.search(r"\b(?:WhatsApp Business Platform|WhatsApp Business API|(?:Facebook )?Ads Manager|Marketing API)\b", claim, re.I)
+            named = [name for name in ("Instagram","Facebook","WhatsApp") if re.search(rf"\b{name}\b", claim, re.I)]
+            scope = product[0] if product else ", ".join(named)
+            confirmed = bool(scope)
+            if confirmed:
+                attribution = True
+                resolved = bool(RESOLVED.search(claim))
+                title = (f"Meta says it resolved service disruptions affecting {scope}" if resolved
+                         else f"Meta confirms service disruptions are affecting {scope}")
+                article = {**article, "title":title, "summary":claim}
+                text = title + " " + claim
     if provider == "azure":
         service = re.search(r"\bazure\s+(storage|dns)\b", article["title"], re.I)
         if service:
             provider += "-" + service[1].lower()
     stamp = article["published_at"]
     return {"key":f"{provider}:{stamp.date().isoformat()}", "provider":provider, "confirmed":confirmed,
-            "resolved":bool(RESOLVED.search(article["title"])), "major":bool(IMPACT.search(text))}
+            "resolved":bool(RESOLVED.search(article["title"])), "major":bool(IMPACT.search(text)),
+            "evidence_article":article, "attribution_required":attribution}
 
 
 def major_development(members: list[dict]) -> bool:
@@ -107,7 +129,7 @@ def group_incidents(clusters: list[dict]) -> list[dict]:
     groups = {}
     remaining = []
     for cluster in clusters:
-        matches = [(item, info) for item in cluster["articles"] if (info := incident(item))]
+        matches = [(info["evidence_article"], info) for item in cluster["articles"] if (info := incident(item))]
         keys = {info["key"] for _, info in matches}
         if len(keys) != 1:
             remaining.append(cluster)
@@ -136,6 +158,8 @@ def group_incidents(clusters: list[dict]) -> list[dict]:
                     latest_activity=max(a["published_at"] for a in articles),
                     source_count=len({a["source"] for a in articles}),
                     incident_key=key, incident_confirmed=bool(confirmed), incident_resolved=info["resolved"],
+                    incident_status_at=primary["published_at"],
+                    incident_attribution_required=info["attribution_required"],
                     breaking_priority=any(candidate["major"] for _, candidate in confirmed))
         remaining.append(base)
     return remaining

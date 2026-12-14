@@ -316,6 +316,41 @@ def test_dec14_azure_history_uses_reported_mitigation_time():
     )
 
 
+def test_breaking_threshold_keeps_materiality_and_freshness():
+    now = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+    item = {**sample_article(now, "https://azure.status.microsoft/history/#azure"),
+            "title":"Mitigated - Azure Storage outage affected multiple regions",
+            "summary":"Storage resources were unavailable across multiple regions."}
+    [story] = tech.candidates([item], [], now)
+    assert tech.story_threshold(story, 85) == 70 < 82
+    minor = dict(item, title="Mitigated - Azure Storage outage affected one region",
+                 summary="One customer reported unavailable storage resources.")
+    assert tech.story_threshold(tech.candidates([minor], [], now)[0], 85) == 85
+    assert tech.candidates([item], [], now+timedelta(hours=7), max_age=24) == []
+    routine = tech.candidates([sample_article(now)], [], now)[0]
+    assert tech.editorial_order((82, True, story, ""), {}) > tech.editorial_order((90, False, routine, ""), {})
+
+
+def test_attributed_meta_can_use_narrower_copy_without_unsupported_numbers(monkeypatch):
+    now = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+    item = {**sample_article(now, "https://example.com/reuters"), "tier":3, "source":"Reuters",
+            "title":"Instagram, Facebook and WhatsApp recover after outage hits thousands",
+            "summary":"Meta's status page showed it had resolved disruptions to its WhatsApp Business Platform. "
+                      "Downdetector counted 50,000 consumer reports."}
+    [story] = tech.candidates([item], [], now)
+    quote = "resolved disruptions to its WhatsApp Business Platform"
+    narrow = story["representative_title"]
+    reply = [dict(id=story["cluster_id"], eligible=True, reason=None, category="Technology",
+                  points=tech.SCORE_LIMITS, breaking=False,
+                  headline="Meta says WhatsApp Business outage affected 50,000 customers worldwide",
+                  evidence=quote, fallback_headline=narrow, fallback_evidence=quote)]
+    editor = Mock(return_value=json.dumps(reply))
+    monkeypatch.setattr(tech.ai, "_chat", editor)
+    assert not tech.supported_headline(reply[0]["headline"], quote, tech.editorial_evidence(story))
+    assert tech.decisions([story], [], 85)[0][3] == narrow
+    editor.assert_called_once()
+
+
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}

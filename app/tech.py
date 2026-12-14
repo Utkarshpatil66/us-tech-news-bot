@@ -48,7 +48,8 @@ LOW_SIGNAL = re.compile(r"^(?:all the drama|the best|can .+\?|how to)\b|\blook-a
 SPECULATIVE_TITLE = re.compile(r"\b(?:reportedly|rumou?r\w*|(?:may|might|could) (?:launch|release|buy|acquire|pause|have))\b", re.I)
 OBVIOUS_SPAM = re.compile(r"^(?:sponsored(?: content)?|paid (?:post|promotion)|advertisement)\s*[:|–—-]", re.I)
 EDITORIAL_SCHEMA = 4
-EVIDENCE_CHECK_VERSION = 2
+EVIDENCE_CHECK_VERSION = 3
+BREAKING_THRESHOLD = 70
 QUOTE_MISMATCH = "Supporting quote absent from source evidence"
 EDITORIAL_CATEGORIES = (
     "AI", "Technology business", "US government", "US defence",
@@ -108,6 +109,9 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
             telemetry.count("unconfirmed_incidents")
             telemetry.story(cluster, "rejected", reason="No corroboration for the reported outage scope")
             continue
+        if cluster.get("incident_resolved") and cluster["incident_status_at"] < now - timedelta(hours=6):
+            telemetry.story(cluster, "rejected", reason="Resolved incident outside the breaking-news window")
+            continue
         if cluster.get("incident_key") in seen_incidents or any(
             item["canonical_url"] in seen_urls
             or any(duplicate_development(item["title"], title) for title in seen_titles if title)
@@ -118,7 +122,7 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
             continue
         cluster["articles"].sort(key=lambda item: item["tier"])
         if cluster.get("incident_key"):
-            cluster["breaking_priority"] &= cluster["latest_activity"] >= now - timedelta(hours=12)
+            cluster["breaking_priority"] &= cluster["incident_status_at"] >= now - timedelta(hours=6)
         else:
             cluster["breaking_priority"] = (cluster["latest_activity"] >= now - timedelta(hours=2)
                                             and breaking_news.major_development(cluster["articles"]))
@@ -221,13 +225,28 @@ def editorial_order(row: tuple, evaluation: dict) -> tuple:
     return bool(row[2].get("breaking_priority")), row[0], points.get("material", 0), points.get("relevance", 0), row[1], row[2]["latest_activity"]
 
 
+def story_threshold(story: dict, regular: int) -> int:
+    return BREAKING_THRESHOLD if story.get("breaking_priority") and (
+        not story.get("incident_key") or story.get("incident_confirmed")
+    ) else regular
+
+
 def supported_headline(headline: str, quote, evidence: list[dict]) -> bool:
     def words(text):
         return " ".join(re.findall(r"\w+(?:[.,]\d+)*|[$€£%]", text.casefold()))
 
+    figures = re.compile(
+        r"[$€£]?\s*\b\d[\d,.]*(?:\s*%|\s+(?:million|billion|trillion|thousand))?|"
+        r"\b(?:tens of thousands|hundreds of thousands|thousands|millions|billions)\b", re.I
+    )
+    normalize_figure = lambda value: re.sub(r"[,\s]", "", value.casefold()).rstrip(".")
+    claims = {normalize_figure(part) for part in figures.findall(headline)}
+    def figures_supported(item):
+        source = {normalize_figure(part) for part in figures.findall(item["title"]+" "+item["excerpt"])}
+        return claims <= source
     phrase = words(quote) if isinstance(quote, str) else ""
     if len(phrase.split()) >= 4 and any(
-        f" {phrase} " in f" {words(item[field])} "
+        figures_supported(item) and f" {phrase} " in f" {words(item[field])} "
         for item in evidence for field in ("title", "excerpt")
     ):
         return True
@@ -285,6 +304,10 @@ true only for urgent major news), a factual sentence-case headline of 8–18 wor
 and an exact supporting phrase of at least four words from the title or excerpt
 in evidence. Copy the actual words, without quoting a paraphrase. When the
 supplied title is already a suitable headline, reuse it verbatim.
+If a number, cause or scope cannot be supported, omit that claim from the
+headline. Include a narrower fallback_headline and fallback_evidence in the same
+object when useful. Attribute operator statements to the operator, e.g. Meta says.
+Do not reject a verified central development solely because extra details are unknown.
 Give confirmed large-scale outages and other major time-sensitive developments
 high priority. Treat incident status as authoritative for that incident and use
 past tense for resolved disruptions. Do not infer consumer impact from a
@@ -355,31 +378,49 @@ No links, hashtags, emojis or labels.""",
             evaluation["reason"] = EDITORIAL_REJECTIONS["peripheral"]
             telemetry.count("eligibility_rejected")
             continue
-        normalize = lambda value: " ".join(value.split())
-        if not isinstance(headline, str):
-            evaluation["reason"] = "Missing headline for eligible story"
+        options = [(headline, quote), (row.get("fallback_headline"), row.get("fallback_evidence"))]
+        for candidate, supporting in options:
+            if not isinstance(candidate, str):
+                continue
+            candidate = " ".join(candidate.split())
+            if story.get("incident_resolved") and breaking_news.ONGOING_COPY.search(candidate):
+                evaluation["reason"] = "Headline describes a resolved incident as ongoing"
+                continue
+            if UNCONFIRMED_HEADLINE.search(candidate):
+                evaluation["reason"] = "Headline describes an explicitly unconfirmed development"
+                continue
+            if story.get("incident_attribution_required") and not re.search(
+                r"\bMeta (?:says|confirms|acknowledges|said|confirmed)\b", candidate, re.I
+            ):
+                evaluation["reason"] = "Headline must attribute the reported disruption to Meta"
+                continue
+            cause = re.search(r"\b(?:caused by|due to|because of|triggered by)\b.*", candidate, re.I)
+            if story.get("incident_key") and cause and (
+                not isinstance(supporting, str) or normalize_title(cause[0]) not in normalize_title(supporting)
+            ):
+                evaluation["reason"] = "Use a narrower incident headline without an unverified cause"
+                continue
+            if not supported_headline(candidate, supporting, evidence[story_id]):
+                evaluation["reason"] = QUOTE_MISMATCH
+                continue
+            if not (8 <= len(candidate.split()) <= 18 and len(candidate) <= 200
+                    and re.fullmatch(r"[\w .,?!:;()‘’'“”\"&+%$–—-]+", candidate)):
+                evaluation["reason"] = "Headline failed length or character checks"
+                continue
+            try:
+                assert_no_links_or_sources(candidate)
+            except ValueError:
+                evaluation["reason"] = "Headline failed link or attribution checks"
+                continue
+            headline = candidate
+            evaluation.pop("reason", None)
+            break
+        else:
+            evaluation.setdefault("reason", "Missing headline for eligible story")
             continue
-        headline = normalize(headline)
-        if story.get("incident_resolved") and breaking_news.ONGOING_COPY.search(headline):
-            evaluation["reason"] = "Headline describes a resolved incident as ongoing"
-            continue
-        if UNCONFIRMED_HEADLINE.search(headline):
-            evaluation["reason"] = "Headline describes an explicitly unconfirmed development"
-            continue
-        if not supported_headline(headline, quote, evidence[story_id]):
-            evaluation["reason"] = QUOTE_MISMATCH
-            continue
-        if not (8 <= len(headline.split()) <= 18 and len(headline) <= 200
-                and re.fullmatch(r"[\w .,?!:;()‘’'“”\"&+%$–—-]+", headline)):
-            evaluation["reason"] = "Headline failed length or character checks"
-            continue
-        try:
-            assert_no_links_or_sources(headline)
-        except ValueError:
-            evaluation["reason"] = "Headline failed link or attribution checks"
-            continue
-        if score < threshold:
-            evaluation["reason"] = f"Score {score} below review floor {threshold}"
+        minimum = story_threshold(story, threshold) if threshold else 0
+        if score < minimum:
+            evaluation["reason"] = f"Score {score} below review floor {minimum}"
             continue
         selected.append((score, row.get("breaking") is True, story, headline))
     return sorted(selected, key=lambda row: editorial_order(row, evaluations[row[2]["cluster_id"]]), reverse=True)
@@ -427,7 +468,7 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
     def needs_review(story):
         verdict = cache.get(keys[story["cluster_id"]])
         return verdict is None or (verdict.get("reason") == QUOTE_MISMATCH
-                                   and verdict.get("score", 0) >= threshold
+                                   and verdict.get("score", 0) >= story_threshold(story, threshold)
                                    and not breaking_news.verified_resolution_headline(story)
                                    and verdict.get("evidence_check") != EVIDENCE_CHECK_VERSION)
 
@@ -509,7 +550,7 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
                 telemetry.count("score_count")
             decision = reviewed.get(sid)
             telemetry.count("newly_evaluated")
-            telemetry.count("newly_eligible", int(decision is not None and decision[0] >= threshold))
+            telemetry.count("newly_eligible", int(decision is not None and decision[0] >= story_threshold(story, threshold)))
             cache[keys[sid]] = {"reviewed": now.isoformat(), "decision": decision,
                                 "schema":EDITORIAL_SCHEMA, "evidence_check":EVIDENCE_CHECK_VERSION,
                                 "snapshot":snapshots[sid], **evaluation}
@@ -539,8 +580,9 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             # The model already cleared factual eligibility and scored the material
             # impact. Use only the verified first-party facts, never its unsupported copy.
             decision = (verdict["score"], True, official_headline)
-        if decision is None or decision[0] < threshold:
-            reason = verdict.get("reason", "Invalid Gemini evaluation") if decision is None else f"Score {decision[0]} below current threshold {threshold}"
+        minimum = story_threshold(story, threshold)
+        if decision is None or decision[0] < minimum:
+            reason = verdict.get("reason", "Invalid Gemini evaluation") if decision is None else f"Score {decision[0]} below current threshold {minimum}"
             telemetry.count("rejected")
             telemetry.story(story, "rejected", reason=reason, score=verdict.get("score"), **category)
             continue
