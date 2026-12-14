@@ -252,6 +252,54 @@ def test_evidence_match_tolerates_formatting_without_permitting_new_claims():
     assert not tech.supported_headline("NASA announces new dates for a crewed mission to Mars", "", evidence)
 
 
+def test_dec14_outages_use_official_scope_and_fast_lane_without_duplicates(monkeypatch):
+    now = datetime(2026, 12, 14, 13, 30, tzinfo=timezone.utc)
+    azure = {**sample_article(now, "https://azure.status.microsoft/en-us/status/history/#YG6T-SK8"),
+             "title":"Mitigated: Azure Storage outage affected multiple Azure regions",
+             "summary":"Storage resources were unavailable across multiple Azure regions."}
+    redundant = {**azure, "canonical_url":"https://example.com/azure", "source":"Reuters", "tier":3,
+                 "title":"Microsoft confirms Azure outage disrupted services across multiple regions"}
+    meta = {**sample_article(now, "https://example.com/meta"), "source":"Reuters", "tier":3,
+            "title":"Instagram, Facebook and WhatsApp recover after an outage",
+            "summary":"Downdetector collected reports from thousands of users."}
+    routine = sample_article(now)
+    stories = tech.candidates([routine, meta, redundant, azure], [], now)
+    first, second = stories
+    assert first["breaking_priority"] and first["incident_resolved"]
+    assert len(first["articles"]) == 2 and not second["breaking_priority"]
+    assert tech.candidates([azure, redundant], [{"incident_key":first["incident_key"]}], now) == []
+    assert tech.breaking_news.incident(meta)["provider"] == "meta"
+    official = {**meta, "canonical_url":"https://metastatus.com/whatsapp-business-api", "tier":1,
+                "title":"Resolved: WhatsApp Business Platform outage affecting thousands of customers",
+                "summary":"WhatsApp Business Platform resolved a major outage."}
+    assert tech.candidates([official], [], now)[0]["breaking_priority"]
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
+    editor = Mock(return_value=[])
+    monkeypatch.setattr(tech, "decisions", editor)
+    day = "2026-12-14"
+    desk = {"ai_usage":{day:9}, "last_editorial_at":(now-timedelta(minutes=1)).isoformat()}
+    tech.review(stories, [], desk, now, day, 10, 60, publish=True, save=lambda: None)
+    assert desk["ai_usage"][day] == 10 and len(editor.call_args.args[0]) == 2
+    tech.review(stories, [], desk, now+timedelta(minutes=12), day, 10, 60, publish=True, save=lambda: None)
+    editor.assert_called_once()
+
+
+def test_resolved_azure_cannot_publish_ongoing_copy(monkeypatch):
+    now = datetime(2026, 12, 14, 14, tzinfo=timezone.utc)
+    item = {**sample_article(now, "https://azure.status.microsoft/en-us/status/history/#YG6T-SK8"),
+            "title":"Mitigated: Azure Storage outage affected multiple Azure regions",
+            "summary":"Storage resources were unavailable across multiple Azure regions."}
+    [story] = tech.candidates([item], [], now)
+    reply = [dict(id=story["cluster_id"], eligible=True, reason=None, category="Technology",
+                  points=tech.SCORE_LIMITS, breaking=True,
+                  headline="Azure outage disrupts storage services across multiple regions",
+                  evidence="Storage resources were unavailable across multiple Azure regions")]
+    monkeypatch.setattr(tech.ai, "_chat", Mock(return_value=json.dumps(reply)))
+    evals = {}
+    assert tech.decisions([story], [], 60, evaluations=evals) == []
+    assert evals[story["cluster_id"]]["reason"] == "Headline describes a resolved incident as ongoing"
+
+
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
     upload = Mock(status_code=201)
     upload.json.return_value = {"id": "img", "type": "image", "status": "ready"}

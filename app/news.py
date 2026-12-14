@@ -77,7 +77,8 @@ def _fetch_one(feed, cache_entry: dict | None = None) -> tuple[list[dict], str |
             refreshed[key] = value
 
     try:
-        parsed = feedparser.parse(content)
+        from app.breaking import AZURE_HISTORY, azure_history_entries
+        parsed = feedparser.FeedParserDict(entries=azure_history_entries(content), feed={}) if url == AZURE_HISTORY else feedparser.parse(content)
     except Exception as exc:
         return [], f"{name}: parse error: {exc}", refreshed
 
@@ -118,7 +119,7 @@ def _fetch_one(feed, cache_entry: dict | None = None) -> tuple[list[dict], str |
             published_at = parse_published(pub_raw) if pub_raw else None
             published_iso = published_at.isoformat() if published_at else ""
 
-            canon = canonical_url(link)
+            canon = link if url == AZURE_HISTORY else canonical_url(link)
             aid = article_id(guid, link, title)
             # Google News identifies the actual publisher on each entry.
             entry_source = e.get("source") or {}

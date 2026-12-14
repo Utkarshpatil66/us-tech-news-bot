@@ -2,6 +2,7 @@
 from urllib.parse import urlencode
 
 from app.config import Feed
+from app.breaking import AZURE_HISTORY
 
 OFFICIAL = {
     "openai.com": "https://openai.com/news/rss.xml",
@@ -19,7 +20,19 @@ TOPICS = {
     "Startups": '"technology startup funding" OR "technology acquisition" OR robotics',
     "Tools and research": '("AI agent" OR "open-source AI" OR humanoid OR "AI benchmark") (releases OR research OR demo OR launches)',
     "Industry": '("technology industry" OR "semiconductor industry" OR "AI adoption") (statistics OR CEO OR survey OR growth)',
+    "Cloud outages": 'Azure outage OR AWS outage OR Google Cloud outage OR Cloudflare outage',
+    "Platform outages": 'Instagram outage OR Facebook outage OR WhatsApp outage',
+    "Major security incidents": '"data breach" OR "cyberattack disruption"',
 }
+STATUS_FEEDS = (
+    ("Azure current status", "https://azure.status.microsoft/en-us/status/feed/"),
+    ("Azure incident history", AZURE_HISTORY),
+    ("AWS Health", "https://status.aws.amazon.com/rss/all.rss"),
+    ("Google Cloud status", "https://status.cloud.google.com/feed.atom"),
+    ("Cloudflare status", "https://www.cloudflarestatus.com/history.atom"),
+    ("OpenAI status", "https://status.openai.com/history.atom"),
+    ("Anthropic status", "https://status.claude.com/history.atom"),
+)
 PUBLIC_FEEDS = (
     ("Federal Register presidential documents", "https://www.federalregister.gov/api/v1/documents.rss?conditions%5Btype%5D%5B%5D=PRESDOCU", "US government"),
     ("Pentagon contracts", "https://www.war.gov/DesktopModules/ArticleCS/RSS.ashx?ContentType=400&Site=945&max=10", "US defence"),
@@ -45,6 +58,7 @@ NATIONAL_TOPICS = {
 }
 
 FEEDS = [Feed(host, url, "tech", 1) for host, url in OFFICIAL.items()]
+FEEDS.extend(Feed(name, url, "tech", 1) for name, url in STATUS_FEEDS)
 FEEDS.extend(Feed(name, url, category, 1) for name, url, category in PUBLIC_FEEDS)
 FEEDS.append(Feed("CNBC Economy", "https://www.cnbc.com/id/20910258/device/rss/rss.html", "Technology business", 2))
 FEEDS.append(Feed("TechCrunch", "https://techcrunch.com/feed/", "tech", 2))

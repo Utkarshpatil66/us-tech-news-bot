@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from requests import ConnectionError, HTTPError, Timeout
 
-from app import ai, article, buffer, config, telemetry
+from app import ai, article, breaking as breaking_news, buffer, config, telemetry
 from app.clustering import cluster_articles
 from app.content import duplicate_development, publication_time, story_problem
 from app.database import StateStore, _today_key
@@ -36,6 +36,7 @@ TRUSTED_PUBLISHERS = {
     "financial times", "venturebeat", "ieee spectrum", "mit technology review",
     "anthropic", "intel newsroom", "amd", "amd newsroom",
     "ieee spectrum", "defense news", "breaking defense", "space news", "spacenews",
+    "bbc", "bbc news", "geekwire", "the washington post",
 }
 DEVELOPMENT = re.compile(
     r"\b(?:launch\w*|releas\w*|unveil\w*|introduc\w*|acquir\w*|"
@@ -99,10 +100,15 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
     eligible.sort(key=lambda item: item["tier"])
     unique, repeated_urls = dedupe_by_url(eligible)
     telemetry.count("duplicates", repeated_urls)
-    clusters = cluster_articles(unique)
+    clusters = breaking_news.group_incidents(cluster_articles(unique))
+    seen_incidents = {post.get("incident_key") for post in history if post.get("incident_key")}
     fresh = []
     for cluster in clusters:
-        if any(
+        if cluster.get("incident_key") and not cluster["incident_confirmed"]:
+            telemetry.count("unconfirmed_incidents")
+            telemetry.story(cluster, "rejected", reason="No corroboration for the reported outage scope")
+            continue
+        if cluster.get("incident_key") in seen_incidents or any(
             item["canonical_url"] in seen_urls
             or any(duplicate_development(item["title"], title) for title in seen_titles if title)
             for item in cluster["articles"]
@@ -111,6 +117,11 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
             telemetry.story(cluster, "duplicate")
             continue
         cluster["articles"].sort(key=lambda item: item["tier"])
+        if cluster.get("incident_key"):
+            cluster["breaking_priority"] &= cluster["latest_activity"] >= now - timedelta(hours=12)
+        else:
+            cluster["breaking_priority"] = (cluster["latest_activity"] >= now - timedelta(hours=2)
+                                            and breaking_news.major_development(cluster["articles"]))
         fresh.append(cluster)
     fresh.sort(key=lambda item: (
         item["latest_activity"] >= now - timedelta(hours=12),
@@ -132,7 +143,8 @@ def candidates(articles: list[dict], history: list[dict], now: datetime, *, max_
         category = story["representative_article"].get("category", "tech")
         counts[category] = counts.get(category, 0) + 1
         (priority if counts[category] <= 3 else overflow).append(story)
-    shortlisted = (priority + overflow)[:12]
+    shortlisted = sorted(priority + overflow, key=lambda item: bool(item.get("breaking_priority")), reverse=True)[:12]
+    telemetry.count("breaking_shortlisted", sum(bool(item.get("breaking_priority")) for item in shortlisted))
     telemetry.count("discovered", len(fresh))
     for cluster in shortlisted:
         telemetry.story(cluster, "discovered")
@@ -206,7 +218,7 @@ def enrich_editorial_evidence(stories: list[dict]) -> dict:
 
 def editorial_order(row: tuple, evaluation: dict) -> tuple:
     points = evaluation.get("points", {})
-    return row[0], points.get("material", 0), points.get("relevance", 0), row[1], row[2]["latest_activity"]
+    return bool(row[2].get("breaking_priority")), row[0], points.get("material", 0), points.get("relevance", 0), row[1], row[2]["latest_activity"]
 
 
 def supported_headline(headline: str, quote, evidence: list[dict]) -> bool:
@@ -273,12 +285,18 @@ true only for urgent major news), a factual sentence-case headline of 8–18 wor
 and an exact supporting phrase of at least four words from the title or excerpt
 in evidence. Copy the actual words, without quoting a paraphrase. When the
 supplied title is already a suitable headline, reuse it verbatim.
+Give confirmed large-scale outages and other major time-sensitive developments
+high priority. Treat incident status as authoritative for that incident and use
+past tense for resolved disruptions. Do not infer consumer impact from a
+business-product notice or infer cancellations or causes absent from the evidence.
 No links, hashtags, emojis or labels.""",
     }, {
         "role": "user",
         "content": json.dumps({
             "reviewed_at": now.isoformat(),
             "stories": evidence,
+            "incident_status": {story["cluster_id"]: ("resolved" if story["incident_resolved"] else "ongoing or unconfirmed recovery")
+                                for story in stories if story.get("incident_key")},
             "prior_headlines": [post.get("headline") or post.get("text", "") for post in history[-80:]],
         }, ensure_ascii=False),
     }]
@@ -342,6 +360,9 @@ No links, hashtags, emojis or labels.""",
             evaluation["reason"] = "Missing headline for eligible story"
             continue
         headline = normalize(headline)
+        if story.get("incident_resolved") and breaking_news.ONGOING_COPY.search(headline):
+            evaluation["reason"] = "Headline describes a resolved incident as ongoing"
+            continue
         if UNCONFIRMED_HEADLINE.search(headline):
             evaluation["reason"] = "Headline describes an explicitly unconfirmed development"
             continue
@@ -391,6 +412,9 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
         sid = story["cluster_id"]
         snapshot = snapshots[sid]
         stable = title_hash(json.dumps([EDITORIAL_SCHEMA, snapshot], sort_keys=True))
+        if story.get("incident_key"):
+            stable = title_hash(json.dumps([EDITORIAL_SCHEMA, story["incident_key"], story["incident_resolved"],
+                                            story.get("breaking_priority", False)]))
         legacy = editorial_key(story)
         key = stable if stable in cache else legacy if legacy in cache else next(
             (key for key, row in reversed(cache.items())
@@ -417,7 +441,8 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
     pacific = now.astimezone(ZoneInfo("America/Los_Angeles"))
     unlocked = 1 + (pacific.hour * 60 + pacific.minute) * ai_limit // 1440
     blocked = desk.get("gemini_limited_day") == ai_day
-    urgent = any(
+    fast_lane = any(story.get("breaking_priority") for story in unseen)
+    urgent = fast_lane or any(
         story["latest_activity"] >= now - timedelta(hours=2) and (
             any(item["tier"] == 1 and DEVELOPMENT.search(item["title"]) for item in story["articles"])
             or story["source_count"] >= 2 and DEVELOPMENT.search(story["representative_title"])
@@ -431,8 +456,13 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
         unlocked = min(ai_limit, unlocked + 2)
     interval = timedelta(minutes=24) if behind else timedelta(days=1) / ai_limit
     reserved = usage >= ai_limit - reserve and usage < ai_limit
-    can_review = (usage < unlocked and not blocked and not reserved
-                  and (not previous or now - previous >= interval))
+    retry_at = publication_time(desk.get("gemini_retry_at"))
+    cooling_down = retry_at is not None and now < retry_at
+    can_review = (usage < ai_limit and not blocked and not reserved and not cooling_down and (
+        fast_lane or (usage < unlocked and (not previous or now - previous >= interval))
+    ))
+    if fast_lane and can_review:
+        telemetry.count("breaking_batches")
     deferred_error = None
     if migrated and publish and not (unseen and can_review):
         save()
@@ -461,6 +491,9 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
                     log.error("event=gemini_http_failure status=%d", status)
                 raise
             deferred_error = f"Gemini temporarily unavailable ({status or type(exc).__name__}); fresh reviews deferred"
+            if publish:
+                desk["gemini_retry_at"] = (now + timedelta(minutes=24)).isoformat()
+                save()
         except Exception:
             telemetry.outcome("Gemini editorial request failed")
             raise
@@ -493,6 +526,8 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
                 reason = "Gemini daily batch cap reached"
             elif reserved:
                 reason = "Final Gemini batch reserved for a major new development"
+            elif cooling_down:
+                reason = "Gemini recovery cooldown; fresh reviews deferred"
             telemetry.outcome(deferred_error or reason)
             telemetry.story(story, "deferred", reason=deferred_error or reason)
             continue
@@ -714,6 +749,8 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             "article_published_at": story["first_detected"].isoformat(),
             "scheduled_at": due.isoformat(), "image": attribution, "asset_id": asset_id,
         }
+        if story.get("incident_key"):
+            record["incident_key"] = story["incident_key"]
         if launch:
             record.update(controlled_launch=True, verified_source=LAUNCH_SOURCE)
             record["article_urls"].append(LAUNCH_SOURCE)
