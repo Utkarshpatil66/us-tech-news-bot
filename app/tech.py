@@ -457,6 +457,8 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             status = exc.response.status_code if isinstance(exc, HTTPError) and exc.response is not None else None
             if isinstance(exc, HTTPError) and (status is None or (status not in {408, 425} and status < 500)):
                 telemetry.outcome(f"Gemini editorial request failed (HTTP {status or 'status unavailable'})")
+                if status is not None:
+                    log.error("event=gemini_http_failure status=%d", status)
                 raise
             deferred_error = f"Gemini temporarily unavailable ({status or type(exc).__name__}); fresh reviews deferred"
         except Exception:
