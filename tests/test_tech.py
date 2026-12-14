@@ -309,6 +309,11 @@ def test_dec14_azure_history_uses_reported_mitigation_time():
     [row] = tech.breaking_news.azure_history_entries(html)
     assert row["id"] == "YG6T-SK8"
     assert row["published"] == "2026-12-14T04:30:00+00:00"
+    story = {"incident_confirmed":True, "incident_resolved":True,
+             "representative_article":{"canonical_url":row["link"], "title":row["title"]}}
+    assert tech.breaking_news.verified_resolution_headline(story) == (
+        "Microsoft mitigates Azure Storage outage affecting multiple regions"
+    )
 
 
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):
