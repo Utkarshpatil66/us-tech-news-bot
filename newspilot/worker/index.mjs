@@ -109,7 +109,7 @@ export function addTelemetry(ledger,payload,now=new Date()) {
   if(bucket._ids.length>=240)throw new Error('Daily telemetry limit reached.');
   bucket._ids.push(incoming.id);
   const counts={};
-  for(const key of stats)if(int(incoming.counts?.[key],0,100000)){
+  for(const key of [...stats,'gemini_deferred','buffer_scheduled','publications_confirmed'])if(int(incoming.counts?.[key],0,100000)){
     counts[key]=incoming.counts[key];bucket[key]=(bucket[key]||0)+counts[key];
   }
   history.days[day]=bucket;

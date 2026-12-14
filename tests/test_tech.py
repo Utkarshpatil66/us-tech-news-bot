@@ -64,7 +64,8 @@ def test_editorial_requires_importance_evidence_and_short_copy(monkeypatch):
     assert evaluations[missing["cluster_id"]]["reason"] == "Missing Gemini evaluation"
     send.assert_called_once()
     assert send.call_args.kwargs["single_request"] is True
-    send.return_value = json.dumps([dict(good, evidence="invented model is available now")])
+    send.return_value = json.dumps([dict(good, headline="OpenAI releases a model with twice the memory for developers",
+                                        evidence="invented model is available now")])
     evaluations = {}
     assert tech.decisions([story], [], 60, evaluations=evaluations, now=now) == []
     assert evaluations[story["cluster_id"]]["reason"] == "Supporting quote absent from source evidence"
@@ -207,8 +208,7 @@ def test_provider_rate_limit_persists_without_another_call(monkeypatch):
     editor = Mock(side_effect=tech.ai.GeminiRateLimited("429"))
     monkeypatch.setattr(tech, "decisions", editor)
     desk = {"ai_usage": {}}
-    with pytest.raises(tech.ai.GeminiRateLimited):
-        tech.review([story], [], desk, now, "2026-12-14", 10, 60, publish=True, save=lambda: None)
+    assert tech.review([story], [], desk, now, "2026-12-14", 10, 60, publish=True, save=lambda: None) == []
     tech.review([story], [], desk, now+timedelta(hours=4), "2026-12-14", 10, 60,
                 publish=True, save=lambda: None)
     editor.assert_called_once()
@@ -223,11 +223,33 @@ def test_editorial_http_failure_reports_status_without_response_body(monkeypatch
     monkeypatch.setattr(tech, "decisions", Mock(side_effect=requests.HTTPError("private payload", response=response)))
     outcome = Mock()
     monkeypatch.setattr(tech.telemetry, "outcome", outcome)
-    with pytest.raises(requests.HTTPError):
-        tech.review([story], [], {"ai_usage": {}}, now, "2026-12-14", 10, 60,
-                    publish=True, save=lambda: None)
-    outcome.assert_called_once_with("Gemini editorial request failed (HTTP 503)")
-    assert "status=503" in caplog.text and "private payload" not in caplog.text
+    assert tech.review([story], [], {"ai_usage": {}}, now, "2026-12-14", 10, 60,
+                       publish=True, save=lambda: None) == []
+    assert outcome.call_args.args == ("Gemini temporarily unavailable (503); fresh reviews deferred",)
+    assert "503" in caplog.text and "private payload" not in caplog.text
+
+
+def test_starved_desk_can_review_earlier_but_reserves_two_batches(monkeypatch):
+    now = datetime(2026, 12, 14, 13, 39, tzinfo=timezone.utc)
+    story = tech.candidates([sample_article(now - timedelta(hours=3))], [], now)[0]
+    monkeypatch.setattr(tech.article, "editorial_excerpt", lambda *_: None)
+    editor = Mock(return_value=[])
+    monkeypatch.setattr(tech, "decisions", editor)
+    day = "2026-12-14"
+    desk = {"ai_usage": {day: 3}, "last_editorial_at":(now-timedelta(minutes=30)).isoformat()}
+    tech.review([story], [], desk, now, day, 10, 60, publish=True, save=lambda: None)
+    assert desk["ai_usage"][day] == 4
+    desk = {"ai_usage": {day: 8}}
+    tech.review([story], [], desk, now, day, 10, 60, publish=True, save=lambda: None)
+    editor.assert_called_once()
+
+
+def test_evidence_match_tolerates_formatting_without_permitting_new_claims():
+    evidence = [{"title":"NASA Announces New Artemis Mission Dates for Research Crews",
+                 "excerpt":"The mission will carry three research instruments."}]
+    assert tech.supported_headline(evidence[0]["title"], None, evidence)
+    assert tech.supported_headline("Artemis carries research instruments", "the mission will carry three", evidence)
+    assert not tech.supported_headline("NASA announces new dates for a crewed mission to Mars", "", evidence)
 
 
 def test_buffer_upload_and_mutation_attach_asset(monkeypatch):

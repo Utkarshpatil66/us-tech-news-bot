@@ -12,7 +12,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
-from requests import HTTPError
+from requests import ConnectionError, HTTPError, Timeout
 
 from app import ai, article, buffer, config, telemetry
 from app.clustering import cluster_articles
@@ -47,6 +47,8 @@ LOW_SIGNAL = re.compile(r"^(?:all the drama|the best|can .+\?|how to)\b|\blook-a
 SPECULATIVE_TITLE = re.compile(r"\b(?:reportedly|rumou?r\w*|(?:may|might|could) (?:launch|release|buy|acquire|pause|have))\b", re.I)
 OBVIOUS_SPAM = re.compile(r"^(?:sponsored(?: content)?|paid (?:post|promotion)|advertisement)\s*[:|–—-]", re.I)
 EDITORIAL_SCHEMA = 4
+EVIDENCE_CHECK_VERSION = 2
+QUOTE_MISMATCH = "Supporting quote absent from source evidence"
 EDITORIAL_CATEGORIES = (
     "AI", "Technology business", "US government", "US defence",
     "US infrastructure", "Energy", "Space", "Science", "Technology",
@@ -207,6 +209,22 @@ def editorial_order(row: tuple, evaluation: dict) -> tuple:
     return row[0], points.get("material", 0), points.get("relevance", 0), row[1], row[2]["latest_activity"]
 
 
+def supported_headline(headline: str, quote, evidence: list[dict]) -> bool:
+    def words(text):
+        return " ".join(re.findall(r"\w+(?:[.,]\d+)*|[$€£%]", text.casefold()))
+
+    phrase = words(quote) if isinstance(quote, str) else ""
+    if len(phrase.split()) >= 4 and any(
+        f" {phrase} " in f" {words(item[field])} "
+        for item in evidence for field in ("title", "excerpt")
+    ):
+        return True
+    # Without a supporting excerpt, only the original publisher's own headline can be used.
+    def original(text):
+        return " ".join(text.casefold().split()).removesuffix(".")
+    return any(original(headline) == original(item["title"]) for item in evidence)
+
+
 def decisions(stories: list[dict], history: list[dict], threshold: int, *,
               evaluations: dict | None = None, now: datetime | None = None,
               evidence: dict | None = None) -> list[tuple[int, bool, dict, str]]:
@@ -253,7 +271,9 @@ peripheral, weak_evidence. Use weak_evidence only when supplied text lacks the
 facts needed to verify a material development. For eligible stories reason is null. Also provide breaking (boolean,
 true only for urgent major news), a factual sentence-case headline of 8–18 words,
 and an exact supporting phrase of at least four words from the title or excerpt
-in evidence. No links, hashtags, emojis or labels.""",
+in evidence. Copy the actual words, without quoting a paraphrase. When the
+supplied title is already a suitable headline, reuse it verbatim.
+No links, hashtags, emojis or labels.""",
     }, {
         "role": "user",
         "content": json.dumps({
@@ -318,18 +338,15 @@ in evidence. No links, hashtags, emojis or labels.""",
             telemetry.count("eligibility_rejected")
             continue
         normalize = lambda value: " ".join(value.split())
-        if not isinstance(quote, str) or len(quote.split()) < 4 or not any(
-            normalize(quote) in normalize(item["title"]) or normalize(quote) in normalize(item["excerpt"])
-            for item in evidence[story_id]
-        ):
-            evaluation["reason"] = "Supporting quote absent from source evidence"
-            continue
         if not isinstance(headline, str):
             evaluation["reason"] = "Missing headline for eligible story"
             continue
         headline = normalize(headline)
         if UNCONFIRMED_HEADLINE.search(headline):
             evaluation["reason"] = "Headline describes an explicitly unconfirmed development"
+            continue
+        if not supported_headline(headline, quote, evidence[story_id]):
+            evaluation["reason"] = QUOTE_MISMATCH
             continue
         if not (8 <= len(headline.split()) <= 18 and len(headline) <= 200
                 and re.fullmatch(r"[\w .,?!:;()‘’'“”\"&+%$–—-]+", headline)):
@@ -360,7 +377,7 @@ def editorial_threshold(posts: list[dict], now: datetime, floor: int, daily_limi
 
 
 def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, ai_day: str,
-           ai_limit: int, threshold: int, *, publish: bool, save) -> list[tuple]:
+           ai_limit: int, threshold: int, *, publish: bool, save, daily_target: int = 5) -> list[tuple]:
     cache = desk.setdefault("editorial_cache", {})
     expires = now - timedelta(days=7)
     desk["editorial_cache"] = cache = {
@@ -384,7 +401,13 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             cache[key].update(schema=EDITORIAL_SCHEMA, snapshot=snapshot)
             migrated = True
         keys[sid] = story["editorial_cache_key"] = key
-    unseen = [story for story in stories if keys[story["cluster_id"]] not in cache]
+    def needs_review(story):
+        verdict = cache.get(keys[story["cluster_id"]])
+        return verdict is None or (verdict.get("reason") == QUOTE_MISMATCH
+                                   and verdict.get("score", 0) >= threshold
+                                   and verdict.get("evidence_check") != EVIDENCE_CHECK_VERSION)
+
+    unseen = [story for story in stories if needs_review(story)]
     telemetry.count("unique_candidates", len(stories))
     telemetry.count("cached_decisions", len(stories) - len(unseen))
     if stories and not unseen:
@@ -400,9 +423,17 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             or story["source_count"] >= 2 and DEVELOPMENT.search(story["representative_title"])
         ) for story in unseen
     )
-    reserved = ai_limit > 1 and usage == ai_limit - 1 and pacific.hour < 22 and not urgent
+    progress = post_quota_used(desk.get("posts", []), _today_key(now))
+    expected = min(daily_target, max(1, (pacific.hour - 6) * daily_target // 14))
+    behind = progress < expected
+    reserve = min(2, ai_limit - 1) if pacific.hour < 18 and not urgent else 0
+    if behind:
+        unlocked = min(ai_limit, unlocked + 2)
+    interval = timedelta(minutes=24) if behind else timedelta(days=1) / ai_limit
+    reserved = usage >= ai_limit - reserve and usage < ai_limit
     can_review = (usage < unlocked and not blocked and not reserved
-                  and (not previous or now - previous >= timedelta(days=1) / ai_limit))
+                  and (not previous or now - previous >= interval))
+    deferred_error = None
     if migrated and publish and not (unseen and can_review):
         save()
     if unseen and can_review:
@@ -421,20 +452,21 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             if publish:
                 desk["gemini_limited_day"] = ai_day
                 save()
-            telemetry.outcome("Gemini rate limit reached; waiting for Pacific reset")
-            raise
-        except HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else None
-            if status is not None:
-                telemetry.outcome(f"Gemini editorial request failed (HTTP {status})")
-                log.error("event=gemini_http_failure status=%d", status)
-            else:
-                telemetry.outcome("Gemini editorial request failed (HTTP status unavailable)")
-            raise
+            deferred_error = "Gemini rate limit reached; waiting for Pacific reset"
+        except (HTTPError, Timeout, ConnectionError) as exc:
+            status = exc.response.status_code if isinstance(exc, HTTPError) and exc.response is not None else None
+            if isinstance(exc, HTTPError) and (status is None or (status not in {408, 425} and status < 500)):
+                telemetry.outcome(f"Gemini editorial request failed (HTTP {status or 'status unavailable'})")
+                raise
+            deferred_error = f"Gemini temporarily unavailable ({status or type(exc).__name__}); fresh reviews deferred"
         except Exception:
             telemetry.outcome("Gemini editorial request failed")
             raise
-        for story in unseen:
+        if deferred_error:
+            telemetry.count("gemini_deferred")
+            telemetry.outcome(deferred_error)
+            log.warning("event=gemini_deferred reason=%s", deferred_error)
+        for story in unseen if not deferred_error else ():
             sid = story["cluster_id"]
             evaluation = evaluations.get(sid, {})
             if "score" in evaluation:
@@ -444,8 +476,9 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             telemetry.count("newly_evaluated")
             telemetry.count("newly_eligible", int(decision is not None and decision[0] >= threshold))
             cache[keys[sid]] = {"reviewed": now.isoformat(), "decision": decision,
-                                "schema":EDITORIAL_SCHEMA, "snapshot":snapshots[sid], **evaluation}
-        if publish:
+                                "schema":EDITORIAL_SCHEMA, "evidence_check":EVIDENCE_CHECK_VERSION,
+                                "snapshot":snapshots[sid], **evaluation}
+        if publish and not deferred_error:
             save()
     selected = []
     for story in stories:
@@ -458,8 +491,8 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
                 reason = "Gemini daily batch cap reached"
             elif reserved:
                 reason = "Final Gemini batch reserved for a major new development"
-            telemetry.outcome(reason)
-            telemetry.story(story, "deferred", reason=reason)
+            telemetry.outcome(deferred_error or reason)
+            telemetry.story(story, "deferred", reason=deferred_error or reason)
             continue
         category = {"category": verdict["category"]} if verdict.get("category") else {}
         decision = verdict["decision"]
@@ -526,6 +559,9 @@ def reconcile(posts: list[dict], now: datetime) -> bool:
         record["checked_at"] = now.isoformat()
         if post.get("status") == "sent" and post.get("sentAt"):
             record.update(status="published", published_at=post["sentAt"])
+            if post.get("externalLink"):
+                record["external_link"] = post["externalLink"]
+            telemetry.count("publications_confirmed")
         elif (
             post.get("status") in {"error", "draft", "needs_approval"}
             or now > publication_time(record["scheduled_at"]) + timedelta(days=1)
@@ -597,7 +633,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
             raise RuntimeError("Source-verified launch story is no longer fresh or is a duplicate")
     else:
         selected = review(stories, history, desk, now, ai_day, ai_limit, threshold,
-                          publish=push, save=lambda: checkpoint(store, push))
+                          publish=push, save=lambda: checkpoint(store, push), daily_target=daily_limit)
         log.info("event=editorial_complete provider=%s model=%s eligible=%d", config.AI_PROVIDER, config.GEMINI_MODEL, len(selected))
     cache = desk.setdefault("reusable_media", {})
     for score, breaking, story, headline in selected:
@@ -691,6 +727,7 @@ def run(*, publish: bool = False, push: bool = False, launch: bool = False) -> t
         record.update(status="scheduled", buffer_id=post["id"], scheduled_at=post.get("dueAt") or due.isoformat())
         checkpoint(store, push)
         telemetry.outcome("Post scheduled through Buffer")
+        telemetry.count("buffer_scheduled")
         telemetry.story(story, "scheduled", image=attribution.get("url"))
         log.info("event=scheduled story=%s buffer_id=%s", story["cluster_id"], post["id"])
         if launch:
