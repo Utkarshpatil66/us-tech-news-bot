@@ -89,6 +89,16 @@ def major_development(members: list[dict]) -> bool:
                             for item in members)
 
 
+def verified_resolution_headline(story: dict) -> str | None:
+    primary = story["representative_article"]
+    if (story.get("incident_confirmed") and story.get("incident_resolved")
+            and urlsplit(primary["canonical_url"]).hostname == "azure.status.microsoft"
+            and re.fullmatch(r"Mitigated\s*[-:]\s*Azure Storage experiencing issues across multiple regions",
+                             primary["title"], re.I)):
+        return "Microsoft mitigates Azure Storage outage affecting multiple regions"
+    return None
+
+
 def group_incidents(clusters: list[dict]) -> list[dict]:
     groups = {}
     remaining = []

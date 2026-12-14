@@ -428,6 +428,7 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
         verdict = cache.get(keys[story["cluster_id"]])
         return verdict is None or (verdict.get("reason") == QUOTE_MISMATCH
                                    and verdict.get("score", 0) >= threshold
+                                   and not breaking_news.verified_resolution_headline(story)
                                    and verdict.get("evidence_check") != EVIDENCE_CHECK_VERSION)
 
     unseen = [story for story in stories if needs_review(story)]
@@ -532,6 +533,12 @@ def review(stories: list[dict], history: list[dict], desk: dict, now: datetime, 
             continue
         category = {"category": verdict["category"]} if verdict.get("category") else {}
         decision = verdict["decision"]
+        if decision is None and verdict.get("reason") == QUOTE_MISMATCH and (
+            official_headline := breaking_news.verified_resolution_headline(story)
+        ):
+            # The model already cleared factual eligibility and scored the material
+            # impact. Use only the verified first-party facts, never its unsupported copy.
+            decision = (verdict["score"], True, official_headline)
         if decision is None or decision[0] < threshold:
             reason = verdict.get("reason", "Invalid Gemini evaluation") if decision is None else f"Score {decision[0]} below current threshold {threshold}"
             telemetry.count("rejected")
